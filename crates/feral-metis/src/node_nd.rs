@@ -16,11 +16,12 @@
 //! invert at the end.
 
 use crate::coarsen::{coarsen, CoarsenCounters};
-use crate::fm_refine::{refine_bisection, refine_separator, refine_separator_fm};
+use crate::fm_refine::{refine_bisection, refine_separator, refine_separator_fm, separator_weight};
 use crate::graph::Graph;
 use crate::initial_partition::{initial_bisect_bfs, initial_bisect_ggp, PART_A, PART_B};
 use crate::rng::SplitMix;
 use crate::separator::construct_separator;
+use crate::trace::{BisectionTrace, Collector};
 use crate::{MetisOptions, MetisStats};
 use feral_ordering_core::{CscPattern, OrderingError};
 
@@ -30,6 +31,17 @@ pub(crate) fn nd_order(
     pattern: &CscPattern<'_>,
     opts: &MetisOptions,
     stats: &mut MetisStats,
+) -> Result<Vec<i32>, OrderingError> {
+    nd_order_collect(pattern, opts, stats, None)
+}
+
+/// [`nd_order`], optionally recording the subproblems that reach multilevel
+/// bisection (for `trace::nd_subproblems`).
+pub(crate) fn nd_order_collect(
+    pattern: &CscPattern<'_>,
+    opts: &MetisOptions,
+    stats: &mut MetisStats,
+    mut collect: Option<&mut Collector>,
 ) -> Result<Vec<i32>, OrderingError> {
     let graph = Graph::from_csc_pattern(pattern)?;
     let n = graph.nvtxs as usize;
@@ -45,7 +57,17 @@ pub(crate) fn nd_order(
         let (sub, vtx_map) = extract_by_label(&graph, &cc_label, c as i32);
         let count = sub.nvtxs as usize;
         if count > 0 {
-            recurse(&sub, &vtx_map, offset, &mut iperm, opts, &mut rng, stats)?;
+            recurse(
+                &sub,
+                &vtx_map,
+                offset,
+                &mut iperm,
+                opts,
+                &mut rng,
+                stats,
+                0,
+                collect.as_deref_mut(),
+            )?;
         }
         offset += count;
     }
@@ -55,6 +77,7 @@ pub(crate) fn nd_order(
     invert_iperm(&iperm, n)
 }
 
+#[allow(clippy::too_many_arguments)] // rewritten with a context in the rayon task
 fn recurse(
     subgraph: &Graph,
     vtx_map: &[i32],
@@ -63,6 +86,8 @@ fn recurse(
     opts: &MetisOptions,
     rng: &mut SplitMix,
     stats: &mut MetisStats,
+    depth: usize,
+    mut collect: Option<&mut Collector>,
 ) -> Result<(), OrderingError> {
     // Issue #246: one interrupt check per recursion node.
     feral_ordering_core::interrupt::check()?;
@@ -83,7 +108,17 @@ fn recurse(
             let (sub, map) = extract_by_label(subgraph, &cc_label, c as i32);
             let map_to_orig: Vec<i32> = map.iter().map(|&local| vtx_map[local as usize]).collect();
             let count = sub.nvtxs as usize;
-            recurse(&sub, &map_to_orig, off, iperm, opts, rng, stats)?;
+            recurse(
+                &sub,
+                &map_to_orig,
+                off,
+                iperm,
+                opts,
+                rng,
+                stats,
+                depth,
+                collect.as_deref_mut(),
+            )?;
             off += count;
         }
         return Ok(());
@@ -96,6 +131,11 @@ fn recurse(
     }
 
     // Multilevel node bisection.
+    if let Some(c) = collect.as_deref_mut() {
+        if depth <= c.max_depth {
+            c.subs.push((depth, subgraph.clone()));
+        }
+    }
     let labels = multilevel_node_bisection(subgraph, opts, rng, stats);
     // Issue #246: an interrupted bisection returns early with labels that
     // may not match `subgraph`; never use them.
@@ -140,8 +180,28 @@ fn recurse(
         .map(|&local| vtx_map[local as usize])
         .collect();
 
-    recurse(&sub_a, &map_a, offset, iperm, opts, rng, stats)?;
-    recurse(&sub_b, &map_b, offset + na, iperm, opts, rng, stats)?;
+    recurse(
+        &sub_a,
+        &map_a,
+        offset,
+        iperm,
+        opts,
+        rng,
+        stats,
+        depth + 1,
+        collect.as_deref_mut(),
+    )?;
+    recurse(
+        &sub_b,
+        &map_b,
+        offset + na,
+        iperm,
+        opts,
+        rng,
+        stats,
+        depth + 1,
+        collect,
+    )?;
     Ok(())
 }
 
@@ -149,11 +209,23 @@ fn recurse(
 /// trials → uncoarsen with FM → convert edge bisection to node
 /// separator → refine separator. Returns labels in {PART_A, PART_B,
 /// PART_SEP}.
-fn multilevel_node_bisection(
+pub(crate) fn multilevel_node_bisection(
     graph: &Graph,
     opts: &MetisOptions,
     rng: &mut SplitMix,
     stats: &mut MetisStats,
+) -> Vec<u8> {
+    bisect(graph, opts, rng, stats, None)
+}
+
+/// [`multilevel_node_bisection`] with an optional stage trace. The trace
+/// only records sizes, it never changes a decision.
+pub(crate) fn bisect(
+    graph: &Graph,
+    opts: &MetisOptions,
+    rng: &mut SplitMix,
+    stats: &mut MetisStats,
+    mut trace: Option<&mut BisectionTrace>,
 ) -> Vec<u8> {
     let mut counters = CoarsenCounters::default();
     let levels = coarsen(graph, opts, rng, &mut counters);
@@ -165,6 +237,11 @@ fn multilevel_node_bisection(
         Some(cg) => &cg.graph,
         None => graph,
     };
+    if let Some(t) = trace.as_deref_mut() {
+        t.n = graph.vwgt.iter().map(|&w| w as usize).sum();
+        t.levels = levels.len();
+        t.coarsest_n = coarsest.nvtxs as usize;
+    }
     let total: i64 = coarsest.vwgt.iter().map(|&w| w as i64).sum();
     let target = total / 2;
 
@@ -187,10 +264,16 @@ fn multilevel_node_bisection(
             opts.fm_passes,
         );
         stats.n_fm_passes += opts.fm_passes;
+        if let Some(t) = trace.as_deref_mut() {
+            t.initial_cuts.push(cut);
+        }
         if cut < best_cut {
             best_cut = cut;
             best_labels = trial_labels;
         }
+    }
+    if let Some(t) = trace.as_deref_mut() {
+        t.best_initial = best_cut;
     }
     let mut labels = best_labels;
 
@@ -203,6 +286,9 @@ fn multilevel_node_bisection(
         construct_separator(coarsest, &mut labels);
         stats.n_fm_passes += opts.fm_passes;
         refine_separator_fm(coarsest, &mut labels, opts.max_imbalance, opts.fm_passes);
+        if let Some(t) = trace.as_deref_mut() {
+            t.sep_at_coarsest = separator_weight(coarsest, &labels) as usize;
+        }
         for level_idx in (0..levels.len()).rev() {
             // Issue #246: return at once — `labels` is sized for this level,
             // and the caller discards it after its `interrupt::check()`.
@@ -223,6 +309,13 @@ fn multilevel_node_bisection(
             labels = proj;
             refine_separator_fm(prev_graph, &mut labels, opts.max_imbalance, opts.fm_passes);
             stats.n_fm_passes += opts.fm_passes;
+            if let Some(t) = trace.as_deref_mut() {
+                t.sep_per_level
+                    .push(separator_weight(prev_graph, &labels) as usize);
+            }
+        }
+        if let Some(t) = trace {
+            t.finish(graph, &labels);
         }
         return labels;
     }
@@ -248,8 +341,11 @@ fn multilevel_node_bisection(
             *p = labels[c];
         }
         labels = proj;
-        refine_bisection(prev_graph, &mut labels, opts.max_imbalance, opts.fm_passes);
+        let cut = refine_bisection(prev_graph, &mut labels, opts.max_imbalance, opts.fm_passes);
         stats.n_fm_passes += opts.fm_passes;
+        if let Some(t) = trace.as_deref_mut() {
+            t.sep_per_level.push(cut.max(0) as usize);
+        }
     }
 
     // Convert edge bisection to node separator.
@@ -257,6 +353,9 @@ fn multilevel_node_bisection(
     // Refine separator (greedy).
     refine_separator(graph, &mut labels, opts.max_imbalance, opts.fm_passes);
     stats.n_fm_passes += opts.fm_passes;
+    if let Some(t) = trace {
+        t.finish(graph, &labels);
+    }
 
     labels
 }

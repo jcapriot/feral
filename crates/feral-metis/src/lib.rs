@@ -45,6 +45,9 @@ pub mod rng;
 #[doc(hidden)]
 #[allow(dead_code, missing_docs)]
 pub mod separator;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod trace;
 
 /// Crate-internal infrastructure exposed for sibling ordering
 /// crates (notably `feral-scotch`) that share the multilevel
@@ -62,6 +65,7 @@ pub mod internals {
     pub use crate::initial_partition;
     pub use crate::rng;
     pub use crate::separator;
+    pub use crate::trace;
 }
 
 pub use feral_ordering_core::interrupt::Interrupt;
