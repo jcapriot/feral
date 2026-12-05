@@ -2,6 +2,7 @@ mod macs;
 mod matrix;
 mod order;
 mod parity;
+mod seps;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -37,6 +38,14 @@ enum Cmd {
         /// MetisOptions overrides for the fork, as key=value.
         #[arg(long = "fork-opt")]
         fork_opt: Vec<String>,
+    },
+    /// Per-subproblem separators against METIS, plus column-count histograms.
+    Seps {
+        matrix: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+        #[arg(long, default_value = "1..=5")]
+        seeds: String,
     },
 }
 
@@ -82,6 +91,17 @@ fn main() -> anyhow::Result<()> {
             }
             let strict: Vec<&str> = strict.split(',').filter(|s| !s.is_empty()).collect();
             parity::run(&matrices, &parity::parse_seeds(&seeds)?, &strict, &base)?;
+        }
+        Cmd::Seps {
+            matrix,
+            depth,
+            seeds,
+        } => {
+            seps::run(
+                &matrix::load(&matrix)?,
+                depth,
+                &parity::parse_seeds(&seeds)?,
+            )?;
         }
     }
     Ok(())

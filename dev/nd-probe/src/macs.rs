@@ -12,6 +12,17 @@ use rivrs_sparse::symmetric::AptpSymbolic;
 /// with `c` entries (diagonal included) costs `r + r(r+1)/2` multiply-adds
 /// with `r = c - 1`, the formula the rivrs bench harness uses per column.
 pub fn l_macs(p: &Pattern, perm: &[i32]) -> anyhow::Result<(f64, f64)> {
+    let (mut entries, mut macs) = (0f64, 0f64);
+    for c in col_counts(p, perm)? {
+        let r = c as f64 - 1.0;
+        entries += c as f64;
+        macs += r + r * (r + 1.0) / 2.0;
+    }
+    Ok((entries, macs))
+}
+
+/// Exact column counts of L (diagonal included) under `perm` (new-to-old).
+pub fn col_counts(p: &Pattern, perm: &[i32]) -> anyhow::Result<Vec<usize>> {
     let n = p.n;
     let mut col_ptr = Vec::with_capacity(n + 1);
     let mut row_idx = Vec::with_capacity(p.row_idx.len() + n);
@@ -33,13 +44,7 @@ pub fn l_macs(p: &Pattern, perm: &[i32]) -> anyhow::Result<(f64, f64)> {
     let perm = Perm::new_checked(fwd.into_boxed_slice(), inv.into_boxed_slice(), n);
     let sym = AptpSymbolic::analyze(a.as_ref(), SymmetricOrdering::Custom(perm.as_ref()))
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let (mut entries, mut macs) = (0f64, 0f64);
-    for &c in sym.col_counts() {
-        let r = c as f64 - 1.0;
-        entries += c as f64;
-        macs += r + r * (r + 1.0) / 2.0;
-    }
-    Ok((entries, macs))
+    Ok(sym.col_counts().to_vec())
 }
 
 #[cfg(test)]
