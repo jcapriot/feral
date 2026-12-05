@@ -1,0 +1,91 @@
+# rayon-nd: where feral-metis loses to METIS (phase 1 diagnosis)
+
+**Date:** 2026-12-05
+**Machine:** bigbox (i9-14900K), C METIS 5 through `metis-sys` 0.3 as a black box
+**Tools:** `dev/nd-probe` (`parity`, `seps`), feral-metis at c81e760 (defaults, `node_refine = true`)
+**Plan:** `dev/plans/2026-12-05-rayon-nd-metis-parity-impl.md`, Task 5
+
+Factor cost is the multiply-adds of L from exact column counts (rivrs-sparse symbolic analysis), the same function for both orderings. Medians are over seeds 1..=5 for both METIS and feral.
+
+## Baseline parity
+
+| matrix | n | METIS median | feral median | ratio |
+|---|---|---|---|---|
+| dc_40 | 64,000 | 7.90e9 | 1.07e10 | 1.35 |
+| dc_70 | 343,000 | 2.91e11 | 3.54e11 | 1.21 |
+| dc_100 (strict) | 1,000,000 | 2.69e12 | 3.17e12 | 1.18 |
+| fdem_30 | 75,690 | 2.01e10 | 2.04e10 | 1.01 |
+| fdem_50 | 360,150 | 4.78e11 | 5.17e11 | 1.08 |
+| fdem_70 (strict) | 999,810 | 3.86e12 | 4.37e12 | 1.13 |
+| grid3d_60 (7-point) | 216,000 | 1.06e11 | 1.37e11 | 1.30 |
+| bloweybq | 10,001 | 1.41e5 | 1.41e5 | 1.00 |
+| linverse | 11,999 | 3.72e5 | 3.73e5 | 1.00 |
+| SiNa | 5,743 | 2.89e9 | 3.97e9 | 1.37 |
+| t2dal | 4,257 | 2.33e6 | 2.58e6 | 1.11 |
+| vibrobox | 12,328 | 4.92e8 | 6.97e8 | 1.42 |
+| aug3dcqp | 35,543 | 1.38e8 | 1.47e8 | 1.06 |
+| blockqp1 | 60,012 | 5.14e6 | 1.82e6 | 0.35 |
+| bratu3d | 27,792 | 2.20e9 | 2.63e9 | 1.19 |
+| cvxqp3 | 17,500 | 6.03e8 | 8.11e8 | 1.35 |
+| ncvxqp1 | 12,111 | 2.68e8 | 3.38e8 | 1.26 |
+
+Verdict: FAIL. The non-strict geometric mean is 1.093, and 10 matrices fail.
+
+## Finding 1: separator sizes match METIS, so cut size isn't the problem
+
+`nd-probe seps --depth 3` bisects the same subgraphs with both, for every subproblem down to depth 3 (15 subproblems per matrix):
+
+| matrix | depth 0 | depth 1 | depth 2 | depth 3 (total separator weight, feral / METIS) |
+|---|---|---|---|---|
+| dc_100 | 1.002 | 0.996 | 1.008 | 1.015 |
+| fdem_70 | 1.014 | 1.019 | 0.997 | 0.999 |
+| grid3d_60 | 1.001 | 1.018 | 1.026 | 1.036 |
+
+Coarsening looks healthy too: 10-14 levels down to a coarsest graph of 60-120 vertices, similar for every subproblem. On the 60^3 grid, both find the 3600-vertex plane at the top.
+
+## Finding 2: feral's splits sit at the imbalance limit, METIS's are even
+
+| matrix | feral balance (larger / smaller side) | METIS balance |
+|---|---|---|
+| dc_100 | 1.31-1.55, typically 1.51 | 1.00 everywhere |
+| fdem_70 | 1.25-1.58, typically 1.54 | 1.01-1.21 |
+| grid3d_60 | 1.24-1.60, typically 1.5 | 1.00 (one subproblem 1.50) |
+
+A balance of 1.5 is a 60/40 split, exactly what `max_imbalance = 0.20` allows. feral's FM spends the whole tolerance to shave a few separator vertices, while METIS returns a near-even split with a separator of the same size. The larger child then carries more of the subtree's fill.
+
+## Finding 3: tightening the cap alone helps FDEM but not DC or the grid
+
+`--fork-opt max_imbalance=X`, same seeds:
+
+| matrix | 0.20 (default) | 0.10 | 0.05 | 0.02 |
+|---|---|---|---|---|
+| dc_100 | 1.178 | 1.133 | 1.120 | 1.129 |
+| fdem_70 | 1.133 | 1.040 | 1.024 | 1.028 |
+| fdem_50 | 1.081 | 1.028 | 1.005 | 1.024 |
+| grid3d_60 | 1.295 | 1.234 | 1.224 | 1.200 |
+| SiNa | 1.375 | 1.202 | 1.053 | 1.058 |
+| vibrobox | 1.417 | 2.442 | 1.652 | 2.220 |
+| geomean (non-strict) | 1.093 | 1.088 | 1.044 | 1.069 |
+
+FDEM nearly closes at 0.05 (fdem_70 at 1.024 is just above METIS's worst seed). DC and the grid keep a 12-22% gap, and vibrobox gets erratic. So imbalance explains part of the gap, but not the 3D-mesh part.
+
+## Finding 4: the remaining loss shows up as wide columns below the top separator
+
+Column-count histograms of L at seed 1:
+
+- On grid3d_60, feral has 5,604 columns with 4096-8192 entries (45% of the work), against METIS's 3,148 (31%). The top separator alone is 3,600 columns either way.
+- dc_100 shows the same pattern one bucket up: 41,810 columns with 4096-8192 entries against 35,443, and 33,451 with 8192-16384 against 30,917.
+
+Separators at depths 1-3 are within 2-4% of METIS's in size, but their columns of L are longer. That means a child's separator is adjacent to more of its ancestors' separator vertices. In other words, the separators are about as small as METIS's but positioned or shaped worse relative to the boundary they inherit. Phase 1 didn't measure this directly.
+
+## Ranked phase 3 candidates
+
+1. **Balance-aware separator refinement.** Prefer the more even split among moves of equal separator weight, and stop spending the imbalance tolerance on one-vertex gains, rather than only capping the imbalance. Evidence: findings 2 and 3. A tighter cap already brings FDEM to about 1.02, and a refinement that targets balance shouldn't hurt the separator size (METIS gets both).
+2. **Measure and reduce the separator halo.** Add to `seps` the number of ancestor-separator vertices adjacent to each subproblem's separator (its contribution to the front width), for both feral and METIS. If feral's halo is larger at equal separator size, the fix is in how the separator is placed within the subgraph, for example tie-breaking FM moves away from the inherited boundary. Evidence: finding 4.
+3. **Multiple bisections per step (`nseps`).** Already planned for phase 2. Taking the best of several separators by weight (plus balance, if candidate 1 lands) should narrow the seed spread, which is also visible in feral's wider min-max ranges (SiNa 3.6e9 to 6.5e9).
+4. **Leaf ordering (`nd_to_amd_switch`, AMD on the leaves).** The columns under 512 entries are under 0.5% of the work on the big matrices, so this is low priority for the 3D meshes, and possibly relevant for the small CI matrices only.
+5. **Coarsening.** No evidence against it: the level counts and coarsest sizes look reasonable, and the separators come out the same size.
+
+Nothing here calls for a fundamentally different algorithm. The gap is in balance and in separator placement, not in coarsening or cut size. blockqp1 is a case where feral is much better (0.35x) and should stay that way.
+
+Logs on bigbox: `~/bench/feral-diag/{parity_base,parity_imb0.10,parity_imb0.05,parity_imb0.02,seps_dc_100,seps_fdem_70,seps_grid3d_60}.log`.
