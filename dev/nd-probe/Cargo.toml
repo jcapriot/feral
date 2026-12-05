@@ -1,0 +1,20 @@
+[package]
+name = "nd-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Measures feral-metis orderings against C METIS (a black box) for the rayon-nd parity work. Not part of the feral workspace: it links C METIS and rivrs-sparse."
+
+# Keep this crate out of feral's workspace.
+[workspace]
+
+[dependencies]
+feral-metis = { path = "../../crates/feral-metis" }
+rivrs-sparse = { git = "https://github.com/jcapriot/rivrs-linalg", branch = "proto/split-front" }
+metis-sys = "0.3"
+faer = "0.24"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+debug = 1
