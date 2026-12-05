@@ -1,6 +1,7 @@
 mod macs;
 mod matrix;
 mod order;
+mod parity;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -24,6 +25,18 @@ enum Cmd {
         seed: u64,
         #[arg(long, default_value_t = 1)]
         nseps: u32,
+    },
+    /// Goal 1 check: METIS vs the fork over several seeds on many matrices.
+    Parity {
+        matrices: Vec<PathBuf>,
+        #[arg(long, default_value = "1..=5")]
+        seeds: String,
+        /// Comma-separated matrix names (file stems) held to the strict rule.
+        #[arg(long, default_value = "")]
+        strict: String,
+        /// MetisOptions overrides for the fork, as key=value.
+        #[arg(long = "fork-opt")]
+        fork_opt: Vec<String>,
     },
 }
 
@@ -56,6 +69,19 @@ fn main() -> anyhow::Result<()> {
                 "{{\"matrix\": \"{name}\", \"order\": \"{order}\", \"seed\": {seed}, \"nseps\": {nseps}, \"n\": {}, \"l_entries\": {l_entries:.6e}, \"l_macs\": {l_macs:.6e}, \"order_s\": {order_s:.4}}}",
                 p.n
             );
+        }
+        Cmd::Parity {
+            matrices,
+            seeds,
+            strict,
+            fork_opt,
+        } => {
+            let mut base = feral_metis::MetisOptions::default();
+            for kv in &fork_opt {
+                parity::apply_opt(&mut base, kv)?;
+            }
+            let strict: Vec<&str> = strict.split(',').filter(|s| !s.is_empty()).collect();
+            parity::run(&matrices, &parity::parse_seeds(&seeds)?, &strict, &base)?;
         }
     }
     Ok(())
