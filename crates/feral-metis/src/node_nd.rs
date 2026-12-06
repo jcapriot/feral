@@ -23,7 +23,7 @@ use crate::fm_refine::{
 use crate::graph::Graph;
 use crate::initial_partition::{initial_bisect_bfs, initial_bisect_ggp, PART_A, PART_B};
 use crate::rng::SplitMix;
-use crate::separator::construct_separator;
+use crate::separator::construct_separator_with;
 use crate::trace::{BisectionTrace, Collector};
 use crate::{MetisOptions, MetisStats};
 use feral_ordering_core::interrupt::{self, Interrupt};
@@ -104,7 +104,9 @@ pub(crate) fn nd_order_collect(
 
     let identity: Vec<i32> = (0..n as i32).collect();
     let mut perm: Vec<i32> = vec![-1; n];
-    let sub = recurse(&graph, &identity, &mut perm, opts, opts.seed, 0, collect)?;
+    let sub = recurse(
+        &graph, &graph, &identity, &mut perm, opts, opts.seed, 0, collect,
+    )?;
     stats.merge(&sub);
     stats.n_components = ncc as u32;
     check_permutation(&perm)?;
@@ -112,8 +114,11 @@ pub(crate) fn nd_order_collect(
 }
 
 /// Order `subgraph` into `out` (one slot per vertex, new-to-old in original
-/// vertex ids via `vtx_map`). Returns the stats of this subtree.
+/// vertex ids via `vtx_map`). `orig` is the whole input graph, which
+/// halo leaves (`leaf_order = 1`) read. Returns the stats of this subtree.
+#[allow(clippy::too_many_arguments)]
 fn recurse(
+    orig: &Graph,
     subgraph: &Graph,
     vtx_map: &[i32],
     out: &mut [i32],
@@ -160,7 +165,9 @@ fn recurse(
                 parts
                     .into_par_iter()
                     .map(|(sub, map, mine, s)| {
-                        interrupt::scope(&intr, || recurse(&sub, &map, mine, opts, s, depth, None))
+                        interrupt::scope(&intr, || {
+                            recurse(orig, &sub, &map, mine, opts, s, depth, None)
+                        })
                     })
                     .collect::<Result<_, _>>()
             })?;
@@ -169,16 +176,30 @@ fn recurse(
             }
         } else {
             for (sub, map, mine, s) in parts {
-                let sc = recurse(&sub, &map, mine, opts, s, depth, collect.as_deref_mut())?;
+                let sc = recurse(
+                    orig,
+                    &sub,
+                    &map,
+                    mine,
+                    opts,
+                    s,
+                    depth,
+                    collect.as_deref_mut(),
+                )?;
                 stats.merge(&sc);
             }
         }
         return Ok(stats);
     }
 
-    // AMD leaf.
+    // Leaf: AMD on the leaf alone, or minimum degree with its halo.
     if n <= opts.nd_to_amd_switch as usize {
-        amd_leaf(subgraph, vtx_map, out, &mut stats)?;
+        if opts.leaf_order == 1 {
+            stats.n_amd_leaf_calls += 1;
+            out.copy_from_slice(&crate::leaf::halo_min_degree(orig, vtx_map));
+        } else {
+            amd_leaf(subgraph, vtx_map, out, &mut stats)?;
+        }
         return Ok(stats);
     }
 
@@ -240,12 +261,12 @@ fn recurse(
             rayon::join(
                 || {
                     interrupt::scope(&intr, || {
-                        recurse(&sub_a, &map_a, out_a, opts, seed_a, depth + 1, None)
+                        recurse(orig, &sub_a, &map_a, out_a, opts, seed_a, depth + 1, None)
                     })
                 },
                 || {
                     interrupt::scope(&intr, || {
-                        recurse(&sub_b, &map_b, out_b, opts, seed_b, depth + 1, None)
+                        recurse(orig, &sub_b, &map_b, out_b, opts, seed_b, depth + 1, None)
                     })
                 },
             )
@@ -253,6 +274,7 @@ fn recurse(
         (ra?, rb?)
     } else {
         let sa = recurse(
+            orig,
             &sub_a,
             &map_a,
             out_a,
@@ -261,7 +283,16 @@ fn recurse(
             depth + 1,
             collect.as_deref_mut(),
         )?;
-        let sb = recurse(&sub_b, &map_b, out_b, opts, seed_b, depth + 1, collect)?;
+        let sb = recurse(
+            orig,
+            &sub_b,
+            &map_b,
+            out_b,
+            opts,
+            seed_b,
+            depth + 1,
+            collect,
+        )?;
         (sa, sb)
     };
     stats.merge(&sa);
@@ -372,7 +403,7 @@ fn uncoarsen_separator(
         Some(cg) => &cg.graph,
         None => graph,
     };
-    construct_separator(coarsest, &mut labels);
+    construct_separator_with(coarsest, &mut labels, opts.sep_cover);
     stats.n_fm_passes += opts.fm_passes;
     refine_separator_fm_with(
         coarsest,
@@ -543,7 +574,7 @@ pub(crate) fn bisect(
     }
 
     // Convert edge bisection to node separator.
-    construct_separator(graph, &mut labels);
+    construct_separator_with(graph, &mut labels, opts.sep_cover);
     // Refine separator (greedy).
     refine_separator(graph, &mut labels, opts.max_imbalance, opts.fm_passes);
     stats.n_fm_passes += opts.fm_passes;

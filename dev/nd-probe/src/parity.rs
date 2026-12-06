@@ -91,6 +91,8 @@ pub fn apply_opt(o: &mut feral_metis::MetisOptions, kv: &str) -> anyhow::Result<
         "nseps" => o.nseps = v.parse()?,
         "sep_balance" => o.sep_balance = v.parse()?,
         "matching" => o.matching = v.parse()?,
+        "sep_cover" => o.sep_cover = v.parse()?,
+        "leaf_order" => o.leaf_order = v.parse()?,
         _ => anyhow::bail!("unknown option {k}"),
     }
     Ok(())

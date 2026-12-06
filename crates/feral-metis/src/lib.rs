@@ -38,6 +38,7 @@ pub mod graph;
 #[doc(hidden)]
 #[allow(dead_code, missing_docs)]
 pub mod initial_partition;
+mod leaf;
 mod node_nd;
 #[doc(hidden)]
 #[allow(dead_code, missing_docs)]
@@ -191,6 +192,18 @@ pub struct MetisOptions {
     /// direction bias lowest-id ties give on meshes. See
     /// `coarsen::coarsen_level_with`.
     pub matching: u32,
+    /// Which minimum vertex cover turns the coarsest edge bisection into
+    /// a node separator: `0` (the default) Konig's construction from the
+    /// A side, `1` the better of the A-side and B-side covers by
+    /// (separator weight, imbalance). See
+    /// `separator::construct_separator_with`.
+    pub sep_cover: u32,
+    /// How nested dissection leaves are ordered: `0` (the default) AMD on
+    /// the leaf alone, `1` exact minimum degree on the leaf plus its halo
+    /// (neighbors in ancestor separators), eliminating only leaf vertices
+    /// (Hendrickson & Rothberg 1998, Pellegrini et al. 2000). See
+    /// `leaf::halo_min_degree`.
+    pub leaf_order: u32,
 }
 
 impl Default for MetisOptions {
@@ -209,6 +222,8 @@ impl Default for MetisOptions {
             nseps: 3,
             sep_balance: 6,
             matching: 2,
+            sep_cover: 0,
+            leaf_order: 0,
         }
     }
 }
