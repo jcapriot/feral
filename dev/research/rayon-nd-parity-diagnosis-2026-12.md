@@ -143,3 +143,22 @@ End to end in rivrs-sparse (`rust-ordering` feature, `Metis` ordering, 8 threads
 | fdem_70 | 6.7 / 68.5 s | 2.5 / 68.1-68.8 s | 75.2 / 70.6-71.3 s |
 
 Backward errors are 0.7-1.7e-15 with no delayed pivots. The FDEM factor is now level with C METIS's. The DC factor is still about 6% slower, but the 3.2 s saved in analysis more than covers it.
+
+## Phase 3, step 2: separator halo (2026-12-05) — not the cause
+
+`nd-probe halo --depth 4` bisects each of feral's subproblems with feral (mode 2 default) and with METIS_ComputeVertexSeparator, then counts in the original graph how many outside vertices (inherited halo) and separator vertices each side touches. Totals per depth, feral / METIS:
+
+| matrix | depth | separator | inherited halo | separator touched |
+|---|---|---|---|---|
+| dc_100 | 2 | 9628 / 9462 (1.018) | 39631 / 39654 (0.999) | 19256 / 18924 |
+| dc_100 | 3 | 18106 / 17735 (1.021) | 58956 / 59022 (0.999) | 36212 / 35470 |
+| dc_100 | 4 | 17438 / 16837 (1.036) | 96133 / 96280 (0.998) | 34876 / 33674 |
+| fdem_70 | 3 | 19803 / 19606 (1.010) | 64495 / 64536 (0.999) | 39606 / 39212 |
+| fdem_70 | 4 | 19669 / 19709 (0.998) | 104327 / 104378 (1.000) | 39338 / 39418 |
+| grid3d_60 | 2 | 3375 / 3275 (1.031) | 14301 / 14337 (0.997) | 6750 / 6550 |
+| grid3d_60 | 3 | 6266 / 5705 (1.098) | 21216 / 21303 (0.996) | 12532 / 11410 |
+| grid3d_60 | 4 | 5235 / 5142 (1.018) | 33565 / 33572 (1.000) | 10470 / 10284 |
+
+The inherited halo is the same within 0.4% everywhere, so separator placement relative to the parent's halo isn't what's left (finding 4's longer columns come from somewhere else). What does differ is separator size below the top: feral's are 2-4% larger on dc_100 at depths 2-4 and up to 10% larger on the grid at depth 3, while fdem_70 is level. That matches where the gap remains (dc and the grid behind, FDEM close), and it compounds over the roughly 12 levels of the recursion.
+
+So the next candidate is bisection quality on the mid-size subgraphs (10k-600k vertices). feral's node refinement is one-sided: each pass moves separator vertices into one side only. A two-sided node FM (Karypis & Kumar 1998 describe node-based FM where a separator vertex can move to either side, taking the better gain) is the most direct thing to try next.
