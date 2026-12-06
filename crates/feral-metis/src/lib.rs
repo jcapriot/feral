@@ -166,22 +166,30 @@ pub struct MetisOptions {
     pub dense_quotient_threshold: Option<usize>,
     /// Independent multilevel node bisections per ND step, keeping the
     /// smallest separator; ties go to the lower run index (METIS's
-    /// `METIS_OPTION_NSEPS`). `0` is treated as 1. Defaults to 1.
+    /// `METIS_OPTION_NSEPS`). `0` is treated as 1. Defaults to 3, which
+    /// roughly doubles the ordering time over 1 and, with the default
+    /// `sep_balance` and `matching`, gives factorizations at or below
+    /// C METIS's cost on the 17-matrix parity set
+    /// (`dev/research/rayon-nd-parity-diagnosis-2026-12.md`, step 5).
     pub nseps: u32,
     /// How node-separator refinement weighs balance (see
     /// `internals::fm_refine::refine_separator_fm_with`): `0` keeps the
     /// lightest separator with passes alternating sides, `1` refines toward
-    /// the lighter side, `2` (the default) also breaks separator-weight ties
-    /// toward the better balanced split. Mode 2 cut the multiply-adds of the
-    /// resulting factorization by about 10% (geometric mean over a 17-matrix
-    /// set, `dev/research/rayon-nd-parity-diagnosis-2026-12.md`), because
-    /// mode 0 spends the whole imbalance tolerance on one-vertex gains.
+    /// the lighter side, `2` also breaks separator-weight ties toward the
+    /// better balanced split, `4` refines both sides at once (two-sided FM),
+    /// `5` keeps the better of 2 and 4 at each level, and `6` (the default)
+    /// runs the whole uncoarsening once with 2 and once with 4 and keeps the
+    /// better final separator. Mode 2 cut the multiply-adds of the resulting
+    /// factorization by about 10% over mode 0 (geometric mean over a
+    /// 17-matrix set, `dev/research/rayon-nd-parity-diagnosis-2026-12.md`),
+    /// and mode 6 about another 5%, at roughly 25% more ordering time.
     pub sep_balance: u32,
     /// Coarsening matching: `0` sorted heavy-edge matching with
     /// lowest-id ties, `1` random matching (the METIS 5.1 manual lists
     /// it as the `ndmetis` default, `-ctype=rm`), `2` sorted heavy-edge
-    /// matching with random ties. See `coarsen::coarsen_level_with`.
-    /// **Default: `0`.**
+    /// matching with random ties (the default). Random ties remove the
+    /// direction bias lowest-id ties give on meshes. See
+    /// `coarsen::coarsen_level_with`.
     pub matching: u32,
 }
 
@@ -198,9 +206,9 @@ impl Default for MetisOptions {
             node_refine: true,
             dense_quotient_enabled: false,
             dense_quotient_threshold: None,
-            nseps: 1,
-            sep_balance: 2,
-            matching: 0,
+            nseps: 3,
+            sep_balance: 6,
+            matching: 2,
         }
     }
 }
