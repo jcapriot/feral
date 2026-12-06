@@ -185,3 +185,21 @@ Parity, fork/METIS median multiply-add ratio, mode 2 balance:
 - Random ties fix the grid (1.18 to 1.09 at nseps 3) without the damage random matching does on SiNa. SiNa's single-separator results swing a lot by seed under either random variant, and nseps 3 settles them.
 - SHEM random ties with nseps 3 fails only dc_100 (1.108) and fdem_70, and fdem_70 fails by being below METIS's best seed (0.985). The strict rule should probably only reject medians above METIS's max.
 - dc_100 sits at 1.07-1.11 in every variant tried so far, so its gap has another cause.
+
+## Phase 3, step 4: two-sided node FM (2026-12-05)
+
+`sep_balance = 4` runs `refine_separator_fm_two_sided`: every separator vertex has a gain for each side, one queue per side, and each step takes the better feasible top (gain ties go to the lighter side). States are ranked as in mode 2. The METIS manual lists this as `-rtype=2sided`, not the `ndmetis` default.
+
+| variant | dc_100 | fdem_70 | grid3d_60 | dc_70 | fdem_50 | t2dal | vibrobox | geomean |
+|---|---|---|---|---|---|---|---|---|
+| mode 2 (default, step 3 control) | 1.075 | 1.032 | 1.129 | 1.082 | 0.992 | 1.039 | 1.302 | 0.981 |
+| two-sided | 0.903 | 1.126 | 1.034 | 0.916 | 1.099 | 1.393 | 3.595 | 1.079 |
+| two-sided, nseps 3 | 0.871 | 1.115 | 0.998 | 0.940 | 1.076 | 1.142 | 2.421 | 1.031 |
+| two-sided, random ties | 0.891 | 1.079 | 0.996 | 0.970 | 1.075 | 1.265 | 3.839 | 1.077 |
+| two-sided, random ties, nseps 3 | **0.687** | 1.113 | **0.866** | 0.924 | 1.076 | 1.078 | 2.080 | 1.002 |
+
+(nseps 3 rows compare against METIS at nseps 3.)
+
+- Two-sided refinement is the first change that closes the regular-mesh gap. dc_100 drops below METIS in every variant, down to 0.69x with random ties and nseps 3 (wide seed spread, 1.67e12 to 2.40e12 multiply-adds).
+- It costs 7-13% on FDEM (the unstructured tetrahedral meshes) and a lot on vibrobox and t2dal. So one refinement isn't right for both kinds of graph.
+- The obvious next test is to run both refinements on each bisection and keep the better state, which costs about twice the refinement time.
