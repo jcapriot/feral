@@ -90,7 +90,6 @@ pub fn apply_opt(o: &mut feral_metis::MetisOptions, kv: &str) -> anyhow::Result<
         "node_refine" => o.node_refine = v.parse()?,
         "nseps" => o.nseps = v.parse()?,
         "sep_balance" => o.sep_balance = v.parse()?,
-        "sep_balance_alpha" => o.sep_balance_alpha = v.parse()?,
         _ => anyhow::bail!("unknown option {k}"),
     }
     Ok(())

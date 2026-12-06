@@ -170,12 +170,13 @@ pub struct MetisOptions {
     pub nseps: u32,
     /// How node-separator refinement weighs balance (see
     /// `internals::fm_refine::refine_separator_fm_with`): `0` keeps the
-    /// lightest separator, `1` refines toward the lighter side, `2` also
-    /// breaks separator-weight ties by balance, `3` minimizes the
-    /// Ashcraft-Liu cost with `sep_balance_alpha`. Defaults to 0.
+    /// lightest separator with passes alternating sides, `1` refines toward
+    /// the lighter side, `2` (the default) also breaks separator-weight ties
+    /// toward the better balanced split. Mode 2 cut the multiply-adds of the
+    /// resulting factorization by about 10% (geometric mean over a 17-matrix
+    /// set, `dev/research/rayon-nd-parity-diagnosis-2026-12.md`), because
+    /// mode 0 spends the whole imbalance tolerance on one-vertex gains.
     pub sep_balance: u32,
-    /// `alpha` in the Ashcraft-Liu cost for `sep_balance = 3`. Defaults to 1.
-    pub sep_balance_alpha: f64,
 }
 
 impl Default for MetisOptions {
@@ -192,8 +193,7 @@ impl Default for MetisOptions {
             dense_quotient_enabled: false,
             dense_quotient_threshold: None,
             nseps: 1,
-            sep_balance: 0,
-            sep_balance_alpha: 1.0,
+            sep_balance: 2,
         }
     }
 }
