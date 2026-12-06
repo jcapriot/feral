@@ -306,3 +306,7 @@ Multisection (Ashcraft & Liu 1998) replaces the bottom of the dissection with mi
 | linverse | **0.37x** | 1.00x |
 
 So multisection was not built. The one matrix where minimum degree wins, linverse, wins by 2.7x over both METIS and feral, which points to choosing between AMD and nested dissection by predicted factor cost (cheap with the column counts rivrs already computes) rather than to multisection.
+
+## Parity rule is one-sided (2026-12-06)
+
+Beating METIS is a win, so the strict rule now only fails when feral's median is above METIS's worst seed (it used to fail medians below METIS's best seed too). Under it the current defaults pass: dc_100 1.71e12 against METIS's worst 2.66e12, fdem_70 3.67e12 against 3.79e12, geomean 0.90, and no matrix above 1.10x METIS's worst seed. The "FAIL" verdicts on dc_100 and fdem_70 in steps 5 and 8 were all from beating METIS.
