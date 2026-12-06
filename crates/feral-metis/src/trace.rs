@@ -53,8 +53,9 @@ impl BisectionTrace {
 pub struct Collector {
     /// Record subproblems at depth `<= max_depth` (the whole graph is 0).
     pub max_depth: usize,
-    /// `(depth, subgraph)` in the order the recursion reaches them.
-    pub subs: Vec<(usize, Graph)>,
+    /// `(depth, subgraph, local -> original vertex)` in the order the
+    /// recursion reaches them.
+    pub subs: Vec<(usize, Graph, Vec<i32>)>,
 }
 
 /// Run one ND bisection step (including `opts.nseps` runs) and return its
@@ -80,6 +81,19 @@ pub fn nd_subproblems(
     opts: &MetisOptions,
     max_depth: usize,
 ) -> Result<Vec<(usize, Graph)>, OrderingError> {
+    Ok(nd_subproblems_with_maps(pattern, opts, max_depth)?
+        .into_iter()
+        .map(|(d, g, _)| (d, g))
+        .collect())
+}
+
+/// [`nd_subproblems`], with each subproblem's map from local to original
+/// vertex ids.
+pub fn nd_subproblems_with_maps(
+    pattern: &CscPattern<'_>,
+    opts: &MetisOptions,
+    max_depth: usize,
+) -> Result<Vec<(usize, Graph, Vec<i32>)>, OrderingError> {
     let mut c = Collector {
         max_depth,
         subs: Vec::new(),
@@ -142,6 +156,25 @@ mod tests {
         assert_eq!(t.part_a + t.part_b + t.final_sep, t.n);
         assert_eq!(t.best_initial, *t.initial_cuts.iter().min().unwrap());
         assert!(t.levels > 0 && t.coarsest_n < t.n);
+    }
+
+    #[test]
+    fn subproblem_maps_point_into_the_original_graph() {
+        let (n, cp, ri) = grid(60);
+        let pat = CscPattern::new(n, &cp, &ri).unwrap();
+        let subs = nd_subproblems_with_maps(&pat, &MetisOptions::default(), 1).unwrap();
+        assert_eq!(subs[0].2, (0..3600).collect::<Vec<i32>>());
+        assert_eq!(subs.len(), 3);
+        for (_, g, map) in &subs {
+            assert_eq!(map.len(), g.nvtxs as usize);
+            // Every local edge is an edge of the original grid.
+            for v in 0..g.nvtxs as usize {
+                for &u in &g.adjncy[g.xadj[v] as usize..g.xadj[v + 1] as usize] {
+                    let (a, b) = (map[v] as usize, map[u as usize]);
+                    assert!(ri[cp[a] as usize..cp[a + 1] as usize].contains(&b));
+                }
+            }
+        }
     }
 
     #[test]
