@@ -88,6 +88,7 @@ pub fn apply_opt(o: &mut feral_metis::MetisOptions, kv: &str) -> anyhow::Result<
         "max_imbalance" => o.max_imbalance = v.parse()?,
         "fm_passes" => o.fm_passes = v.parse()?,
         "node_refine" => o.node_refine = v.parse()?,
+        "nseps" => o.nseps = v.parse()?,
         _ => anyhow::bail!("unknown option {k}"),
     }
     Ok(())
@@ -123,7 +124,7 @@ pub fn run(
             fork: Vec::new(),
         };
         for &seed in seeds {
-            let pm = crate::order::metis(&p, seed as i32, 1)?;
+            let pm = crate::order::metis(&p, seed as i32, base.nseps.max(1) as i32)?;
             r.metis.push(crate::macs::l_macs(&p, &pm)?.1);
             let opts = feral_metis::MetisOptions {
                 seed,
@@ -196,6 +197,13 @@ mod tests {
         let v = verdict(&[row("a", &m, &[100.0; 5]), row("b", &m, &[103.0; 5])], &[]);
         assert!((v.geomean_ratio - 1.0149).abs() < 1e-4);
         assert!(v.pass);
+    }
+
+    #[test]
+    fn apply_opt_sets_nseps() {
+        let mut o = feral_metis::MetisOptions::default();
+        apply_opt(&mut o, "nseps=3").unwrap();
+        assert_eq!(o.nseps, 3);
     }
 
     #[test]
