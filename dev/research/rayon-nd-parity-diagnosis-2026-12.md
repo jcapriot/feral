@@ -144,7 +144,7 @@ End to end in rivrs-sparse (`rust-ordering` feature, `Metis` ordering, 8 threads
 
 Backward errors are 0.7-1.7e-15 with no delayed pivots. The FDEM factor is now level with C METIS's. The DC factor is still about 6% slower, but the 3.2 s saved in analysis more than covers it.
 
-## Phase 3, step 2: separator halo (2026-12-05) — not the cause
+## Phase 3, step 2: separator halo (2026-12-05), not the cause
 
 `nd-probe halo --depth 4` bisects each of feral's subproblems with feral (mode 2 default) and with METIS_ComputeVertexSeparator, then counts in the original graph how many outside vertices (inherited halo) and separator vertices each side touches. Totals per depth, feral / METIS:
 
@@ -233,3 +233,39 @@ Ordering time at 8 threads (P-cores), seed 1, 3 reps, against single-threaded C 
 | feral mode 6, random ties, nseps 3 | 5.1 | 1.70e12 | 6.3-7.4 | 3.63e12 |
 
 Mode 6 alone costs about 0.4-0.6 s and lands at METIS's factor cost. With random ties and nseps 3, ordering takes about as long as single-threaded METIS, and dc_100 needs 36% fewer multiply-adds than METIS (6% fewer on fdem_70).
+
+## Phase 3, step 6: new defaults, end to end in rivrs (2026-12-05)
+
+The defaults are now `sep_balance = 6`, `matching = 2` and `nseps = 3`. rivrs passes its own `nseps` (default 1) to feral-metis, so both values were run through the rivrs-sparse `rust-ordering` build (`rustbench-c`, 8 P-cores, `metis` ordering, 2 reps, the spread between reps was under 3%). Times are rep 1, in seconds.
+
+| | dc_100 analyze | dc_100 factor | dc_100 total | dc_100 multiply-adds | fdem_70 analyze | fdem_70 factor | fdem_70 total | fdem_70 multiply-adds |
+|---|---|---|---|---|---|---|---|---|
+| C METIS, nseps 1 | 4.95 | 14.77 | 19.72 | 2.71e12 | 6.64 | 68.05 | 74.68 | 3.92e12 |
+| C METIS, nseps 3 | 11.07 | 14.49 | 25.56 | 2.62e12 | 14.86 | 65.85 | 80.71 | 3.71e12 |
+| feral, nseps 1 | 2.33 | 12.45 | 14.77 | 2.24e12 | 3.55 | 67.22 | 70.77 | 3.82e12 |
+| feral, nseps 3 | 5.12 | 10.06 | 15.17 | 1.71e12 | 7.49 | 63.11 | 70.60 | 3.65e12 |
+
+- At rivrs's default nseps 1, analyze plus factor is 25% faster than C METIS on dc_100 and 5% faster on fdem_70, and peak memory is lower on both (8.2 vs 9.1 GB, 22.7 vs 23.0 GB).
+- nseps 3 buys a further 20% off the dc_100 factorization but spends it back in ordering time, so the totals match nseps 1. It would win when one analysis is reused for several factorizations.
+- The earlier rust-ordering runs (mode 2, lowest-id ties) were 2-3 s slower than C METIS on dc_100. That gap is gone.
+
+## Phase 3, step 7: compression and data reduction (2026-12-05)
+
+Following Ashcraft (1995) and Ost, Schulz & Strash (2021), `nd-probe reduce` counts, independently of feral-scotch and feral-kahip, how far each reduction alone would shrink each graph: closed twins (the compression METIS applies by default), open twins, the degree-1 cascade, and degree-2 vertices left after it.
+
+| matrix | closed twins (classes / n) | open twins | degree-1 removed | degree-2 left |
+|---|---|---|---|---|
+| dc_*, fdem_*, grid3d_60 | 1.000 | 1.000 | 0 | 0 |
+| bloweybq, SiNa, t2dal | 1.000 | 1.000 | 0 | 0 |
+| linverse, vibrobox | 0.9997 | 1.000 | 0 | 0 |
+| aug3dcqp | 1.000 | 0.926 | 0.135 | 0.642 |
+| blockqp1 | 0.667 | 0.9999 | 0 | 0 |
+| bratu3d | 1.000 | 0.990 | 0.114 | 0 |
+| cvxqp3 | 1.000 | 0.9999 | 0 | 0.0002 |
+| ncvxqp1 | 1.000 | 1.000 | 0.009 | 0.037 |
+
+- The matrices where feral still trails METIS (cvxqp3 1.06, t2dal 1.03, SiNa 1.03, ncvxqp1 1.01) have nothing to reduce, so neither compression nor the reductions explain that gap.
+- Only blockqp1 compresses, and there METIS gives the same factor (5.14e6 multiply-adds) with compression on or off (`macs --metis-compress false`). Compression only halves METIS's ordering time there, and feral is already at 0.35x METIS's cost on it.
+- aug3dcqp and bratu3d have real degree-1 and degree-2 structure, which would cut ordering time, but feral is already at or below METIS on both.
+
+The next candidates for the remaining irregular matrices are the leaf orderings with boundary knowledge (multisection, Ashcraft & Liu 1998, and halo minimum degree, Hendrickson & Rothberg 1998, Pellegrini), and picking among the minimum vertex covers with the Dulmage-Mendelsohn decomposition (Pothen & Fan 1990).

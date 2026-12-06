@@ -974,8 +974,9 @@ mod tests {
     }
 
     #[test]
-    fn nseps_default_is_one() {
-        assert_eq!(MetisOptions::default().nseps, 1);
+    fn defaults_are_best_of_both_random_ties_three_separators() {
+        let o = MetisOptions::default();
+        assert_eq!((o.sep_balance, o.matching, o.nseps), (6, 2, 3));
     }
 
     #[test]
