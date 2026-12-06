@@ -47,6 +47,9 @@ enum Cmd {
         /// MetisOptions overrides for the fork, as key=value.
         #[arg(long = "fork-opt")]
         fork_opt: Vec<String>,
+        /// Score the fork as the cheaper of its ordering and AMD per seed.
+        #[arg(long)]
+        choose_amd: bool,
     },
     /// Per-subproblem separator halos, feral against METIS.
     Halo {
@@ -120,13 +123,20 @@ fn main() -> anyhow::Result<()> {
             seeds,
             strict,
             fork_opt,
+            choose_amd,
         } => {
             let mut base = feral_metis::MetisOptions::default();
             for kv in &fork_opt {
                 parity::apply_opt(&mut base, kv)?;
             }
             let strict: Vec<&str> = strict.split(',').filter(|s| !s.is_empty()).collect();
-            parity::run(&matrices, &parity::parse_seeds(&seeds)?, &strict, &base)?;
+            parity::run(
+                &matrices,
+                &parity::parse_seeds(&seeds)?,
+                &strict,
+                &base,
+                choose_amd,
+            )?;
         }
         Cmd::Halo {
             matrix,

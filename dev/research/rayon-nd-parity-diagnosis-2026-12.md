@@ -305,8 +305,55 @@ Multisection (Ashcraft & Liu 1998) replaces the bottom of the dissection with mi
 | vibrobox | 1.17x | 1.06x |
 | linverse | **0.37x** | 1.00x |
 
-So multisection was not built. The one matrix where minimum degree wins, linverse, wins by 2.7x over both METIS and feral, which points to choosing between AMD and nested dissection by predicted factor cost (cheap with the column counts rivrs already computes) rather than to multisection.
+That pointed away from multisection, but step 9 tries it anyway rather than assuming. The one matrix where minimum degree wins, linverse, wins by 2.7x over both METIS and feral.
 
 ## Parity rule is one-sided (2026-12-06)
 
 Beating METIS is a win, so the strict rule now only fails when feral's median is above METIS's worst seed (it used to fail medians below METIS's best seed too). Under it the current defaults pass: dc_100 1.71e12 against METIS's worst 2.66e12, fdem_70 3.67e12 against 3.79e12, geomean 0.90, and no matrix above 1.10x METIS's worst seed. The "FAIL" verdicts on dc_100 and fdem_70 in steps 5 and 8 were all from beating METIS.
+
+## Phase 3, step 9: trying multisection, AMD choice and Hopcroft-Karp (2026-12-06)
+
+Step 8 argued these three away from other measurements. This step runs them.
+
+**Choosing the cheaper of nested dissection and AMD** (`parity --choose-amd`: per seed, the lower of the fork's multiply-adds and AMD's on the whole graph, which is what a choice by predicted factor cost would pick). Same defaults, 17 matrices, 5 seeds:
+
+| matrix | ND only | cheaper of ND and AMD | AMD time (s) |
+|---|---|---|---|
+| linverse | 1.001 | **0.371** | 0.002 |
+| bloweybq | 0.997 | **0.638** | 0.002 |
+| all others | | unchanged (ND cheaper) | |
+| dc_100 | 0.669 | 0.669 | 1.28 |
+| fdem_70 | 0.987 | 0.987 | 0.84 |
+| geomean | 0.902 | **0.819** | |
+
+AMD costs 1.3 s on dc_100 and 0.8 s on fdem_70 (serial), against about 5 s and 7 s for the 8-thread dissection, so running it alongside the dissection would hide most of it. The verdict passes.
+
+**Multisection** (`multisection = 1`, `2` with AMD's dense-row deferral off): domains first, then the whole multisector by AMD on the graph left after eliminating the domains (`multisect::reorder`). Parity with 200-vertex halo domains:
+
+| matrix | ND | multisection |
+|---|---|---|
+| dc_100 | 0.669 | 2.02 |
+| fdem_70 | 0.987 | 5.91 |
+| grid3d_60 | 0.816 | 1.73 |
+| cvxqp3 | 1.060 | 1.86 |
+| SiNa | 1.027 | 2.20 |
+| t2dal | 1.033 | **0.897** |
+| geomean | 0.902 | 1.40 |
+
+Turning off dense-row deferral fixes SiNa (6.2e9 to 3.7e9 multiply-adds, seed 1) and helps vibrobox a little, nothing else. Larger domains (AMD on each, seed 1, multiply-adds against plain ND):
+
+| matrix | 1000 | 4000 | 16000 |
+|---|---|---|---|
+| dc_40 | 1.17 | 1.13 | 1.69 |
+| fdem_30 | 1.94 | 1.41 | 1.66 |
+| grid3d_60 | 1.44 | 1.23 | 1.30 |
+| cvxqp3 | 1.15 | 1.44 | 2.52 |
+| SiNa | 1.15 | 1.91 | 2.69 |
+| ncvxqp1 | 1.21 | 1.57 | 4.28 |
+| linverse | 1.00 | 1.00 | 0.37 |
+
+Multisection is worse at every domain size on everything except t2dal (and linverse at 16000, which is AMD on the whole matrix). Minimum degree on the multisector loses the top-down order nested dissection gives the separators. It stays as an option, off by default.
+
+**Hopcroft-Karp** replaces Kuhn's matching in `construct_separator`. The orderings are identical (the Konig covers come from the Dulmage-Mendelsohn decomposition, which doesn't depend on the matching, and the thread-test hashes didn't move). Ordering time at 8 P-cores, 3 reps, Kuhn against Hopcroft-Karp: dc_100 4.92-5.01 s against 4.82-5.29 s, fdem_70 6.94-7.21 s against 6.81-7.42 s, grid3d_60 0.81-1.00 s against 0.82-0.94 s. No measurable difference, since the matching only runs on the coarsest graph. It stays, being no slower and `O(E sqrt(V))` instead of `O(VE)`.
+
+The one change worth making is the AMD choice. It needs a cheap factor cost estimate for both orderings (etree and column counts, which rivrs already computes in its analysis).

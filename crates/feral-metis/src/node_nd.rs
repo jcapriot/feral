@@ -90,6 +90,18 @@ impl MetisStats {
     }
 }
 
+/// Shared, read-mostly state for one ordering call.
+struct Ctx<'a> {
+    /// The whole input graph (halo leaves read it).
+    orig: &'a Graph,
+    /// Separator membership by original vertex, filled only for
+    /// multisection (empty otherwise).
+    sep: Vec<std::sync::atomic::AtomicBool>,
+}
+
+/// Cap on the multisector elimination graph's adjacency entries.
+const MULTISECTION_MAX_ENTRIES: usize = 200_000_000;
+
 /// [`nd_order`], optionally recording the subproblems that reach multilevel
 /// bisection (for `trace::nd_subproblems`).
 pub(crate) fn nd_order_collect(
@@ -104,21 +116,45 @@ pub(crate) fn nd_order_collect(
 
     let identity: Vec<i32> = (0..n as i32).collect();
     let mut perm: Vec<i32> = vec![-1; n];
+    let ctx = Ctx {
+        orig: &graph,
+        sep: if opts.multisection >= 1 {
+            (0..n).map(|_| Default::default()).collect()
+        } else {
+            Vec::new()
+        },
+    };
     let sub = recurse(
-        &graph, &graph, &identity, &mut perm, opts, opts.seed, 0, collect,
+        &ctx, &graph, &identity, &mut perm, opts, opts.seed, 0, collect,
     )?;
     stats.merge(&sub);
+    if opts.multisection >= 1 {
+        let is_sep: Vec<bool> = ctx
+            .sep
+            .iter()
+            .map(|b| b.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        if let Some(p) = crate::multisect::reorder(
+            &graph,
+            &perm,
+            &is_sep,
+            MULTISECTION_MAX_ENTRIES,
+            opts.multisection == 1,
+        )? {
+            perm = p;
+            stats.n_multisector_vertices = is_sep.iter().filter(|&&s| s).count() as u32;
+        }
+    }
     stats.n_components = ncc as u32;
     check_permutation(&perm)?;
     Ok(perm)
 }
 
 /// Order `subgraph` into `out` (one slot per vertex, new-to-old in original
-/// vertex ids via `vtx_map`). `orig` is the whole input graph, which
-/// halo leaves (`leaf_order = 1`) read. Returns the stats of this subtree.
+/// vertex ids via `vtx_map`). Returns the stats of this subtree.
 #[allow(clippy::too_many_arguments)]
 fn recurse(
-    orig: &Graph,
+    ctx: &Ctx<'_>,
     subgraph: &Graph,
     vtx_map: &[i32],
     out: &mut [i32],
@@ -166,7 +202,7 @@ fn recurse(
                     .into_par_iter()
                     .map(|(sub, map, mine, s)| {
                         interrupt::scope(&intr, || {
-                            recurse(orig, &sub, &map, mine, opts, s, depth, None)
+                            recurse(ctx, &sub, &map, mine, opts, s, depth, None)
                         })
                     })
                     .collect::<Result<_, _>>()
@@ -177,7 +213,7 @@ fn recurse(
         } else {
             for (sub, map, mine, s) in parts {
                 let sc = recurse(
-                    orig,
+                    ctx,
                     &sub,
                     &map,
                     mine,
@@ -196,7 +232,7 @@ fn recurse(
     if n <= opts.nd_to_amd_switch as usize {
         if opts.leaf_order == 1 {
             stats.n_amd_leaf_calls += 1;
-            out.copy_from_slice(&crate::leaf::halo_min_degree(orig, vtx_map));
+            out.copy_from_slice(&crate::leaf::halo_min_degree(ctx.orig, vtx_map));
         } else {
             amd_leaf(subgraph, vtx_map, out, &mut stats)?;
         }
@@ -240,6 +276,9 @@ fn recurse(
     let (out_b, out_s) = rest.split_at_mut(nb);
     for (slot, &v) in out_s.iter_mut().zip(&s_verts) {
         *slot = vtx_map[v as usize];
+        if let Some(b) = ctx.sep.get(vtx_map[v as usize] as usize) {
+            b.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     let (sub_a, map_a_local) = extract_by_list(subgraph, &a_verts);
@@ -261,12 +300,12 @@ fn recurse(
             rayon::join(
                 || {
                     interrupt::scope(&intr, || {
-                        recurse(orig, &sub_a, &map_a, out_a, opts, seed_a, depth + 1, None)
+                        recurse(ctx, &sub_a, &map_a, out_a, opts, seed_a, depth + 1, None)
                     })
                 },
                 || {
                     interrupt::scope(&intr, || {
-                        recurse(orig, &sub_b, &map_b, out_b, opts, seed_b, depth + 1, None)
+                        recurse(ctx, &sub_b, &map_b, out_b, opts, seed_b, depth + 1, None)
                     })
                 },
             )
@@ -274,7 +313,7 @@ fn recurse(
         (ra?, rb?)
     } else {
         let sa = recurse(
-            orig,
+            ctx,
             &sub_a,
             &map_a,
             out_a,
@@ -283,16 +322,7 @@ fn recurse(
             depth + 1,
             collect.as_deref_mut(),
         )?;
-        let sb = recurse(
-            orig,
-            &sub_b,
-            &map_b,
-            out_b,
-            opts,
-            seed_b,
-            depth + 1,
-            collect,
-        )?;
+        let sb = recurse(ctx, &sub_b, &map_b, out_b, opts, seed_b, depth + 1, collect)?;
         (sa, sb)
     };
     stats.merge(&sa);

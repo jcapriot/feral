@@ -39,6 +39,7 @@ pub mod graph;
 #[allow(dead_code, missing_docs)]
 pub mod initial_partition;
 mod leaf;
+mod multisect;
 mod node_nd;
 #[doc(hidden)]
 #[allow(dead_code, missing_docs)]
@@ -204,6 +205,13 @@ pub struct MetisOptions {
     /// (Hendrickson & Rothberg 1998, Pellegrini et al. 2000). See
     /// `leaf::halo_min_degree`.
     pub leaf_order: u32,
+    /// `1` reorders the separator vertices of the finished dissection as one
+    /// multisector by AMD on the graph left after eliminating the domains
+    /// (Ashcraft & Liu 1998, see `multisect::reorder`); `0` (the default)
+    /// keeps nested dissection's level-by-level order. Skipped when the
+    /// domains' boundary cliques would exceed 2e8 entries. `2` is the same
+    /// with AMD's dense-row deferral off for the multisector.
+    pub multisection: u32,
 }
 
 impl Default for MetisOptions {
@@ -224,6 +232,7 @@ impl Default for MetisOptions {
             matching: 2,
             sep_cover: 0,
             leaf_order: 0,
+            multisection: 0,
         }
     }
 }
@@ -249,6 +258,9 @@ pub struct MetisStats {
     /// Number of subgraphs handed off to the AMD leaf solver (when
     /// `nd_to_amd_switch` triggers).
     pub n_amd_leaf_calls: u32,
+    /// Multisector vertices reordered by `multisection = 1` (0 when it is
+    /// off or its elimination graph was over the size cap).
+    pub n_multisector_vertices: u32,
 }
 
 /// Compute a fill-reducing METIS nested-dissection ordering.

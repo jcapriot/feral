@@ -170,6 +170,23 @@ fn leaf_and_cover_options_same_perm_any_thread_count() {
 }
 
 #[test]
+fn multisection_same_perm_any_thread_count() {
+    let g = grid3(30, Some(7));
+    let pat = CscPattern::new(g.0, &g.1, &g.2).unwrap();
+    let opts = MetisOptions {
+        multisection: 1,
+        leaf_order: 1,
+        ..Default::default()
+    };
+    let (base, _, stats) = pool(1).install(|| metis_order_full(&pat, &opts).unwrap());
+    assert!(stats.n_multisector_vertices > 0);
+    let mut sorted = base.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..g.0 as i32).collect::<Vec<_>>());
+    assert_eq!(order_in(8, &g, &opts), base);
+}
+
+#[test]
 fn nested_in_pool() {
     let g = grid3(24, None);
     let pat = CscPattern::new(g.0, &g.1, &g.2).unwrap();

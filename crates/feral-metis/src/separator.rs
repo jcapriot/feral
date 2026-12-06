@@ -110,13 +110,10 @@ pub fn construct_separator_with(graph: &Graph, labels: &mut [u8], cover: u32) ->
         }
     }
 
-    // 4. Kuhn's algorithm for maximum bipartite matching.
-    let mut match_a: Vec<i32> = vec![-1; na]; // match_a[ai] = bi or -1
-    let mut match_b: Vec<i32> = vec![-1; nb]; // match_b[bi] = ai or -1
-    for ai in 0..na {
-        let mut visited: Vec<bool> = vec![false; nb];
-        try_augment(ai as i32, &adj, &mut match_a, &mut match_b, &mut visited);
-    }
+    // 4. Maximum bipartite matching (Hopcroft & Karp 1973). The Konig
+    //    covers below come from the Dulmage-Mendelsohn decomposition,
+    //    which doesn't depend on which maximum matching is found.
+    let (match_a, match_b) = hopcroft_karp(&adj, nb);
 
     // 5. König's construction. Starting from unmatched A-vertices,
     //    alternately walk unmatched edges (A→B) and matched edges (B→A).
@@ -214,7 +211,101 @@ fn konig_reach(
     (in_l, in_r)
 }
 
+/// Maximum matching of a bipartite graph (left side `adj.len()`, right side
+/// `nr`) by Hopcroft & Karp (1973): each phase finds a maximal set of
+/// vertex-disjoint shortest augmenting paths with one BFS and one DFS, for
+/// `O(E sqrt(V))` total. Returns (`match_l[l]` = right vertex or -1,
+/// `match_r[r]` = left vertex or -1).
+fn hopcroft_karp(adj: &[Vec<i32>], nr: usize) -> (Vec<i32>, Vec<i32>) {
+    const INF: u32 = u32::MAX;
+    let nl = adj.len();
+    let mut match_l = vec![-1i32; nl];
+    let mut match_r = vec![-1i32; nr];
+    let mut dist = vec![INF; nl];
+    let mut queue: Vec<usize> = Vec::with_capacity(nl);
+    // Iterative DFS state: per left vertex, the next edge to try.
+    let mut next_edge = vec![0usize; nl];
+    let mut stack: Vec<usize> = Vec::new();
+    loop {
+        // BFS from free left vertices, layering by alternating distance.
+        queue.clear();
+        for l in 0..nl {
+            if match_l[l] < 0 {
+                dist[l] = 0;
+                queue.push(l);
+            } else {
+                dist[l] = INF;
+            }
+        }
+        let mut found = false;
+        let mut head = 0;
+        while head < queue.len() {
+            let l = queue[head];
+            head += 1;
+            for &r in &adj[l] {
+                let m = match_r[r as usize];
+                if m < 0 {
+                    found = true;
+                } else if dist[m as usize] == INF {
+                    dist[m as usize] = dist[l] + 1;
+                    queue.push(m as usize);
+                }
+            }
+        }
+        if !found {
+            break;
+        }
+        // DFS along the layers from each free left vertex.
+        next_edge.iter_mut().for_each(|e| *e = 0);
+        for root in 0..nl {
+            if match_l[root] >= 0 {
+                continue;
+            }
+            stack.clear();
+            stack.push(root);
+            while let Some(&l) = stack.last() {
+                if next_edge[l] == adj[l].len() {
+                    // Dead end: drop l from this phase.
+                    dist[l] = INF;
+                    stack.pop();
+                    continue;
+                }
+                let r = adj[l][next_edge[l]] as usize;
+                next_edge[l] += 1;
+                let m = match_r[r];
+                if m < 0 {
+                    // Augment along the stack: each left vertex on it takes
+                    // the right vertex its last tried edge points to.
+                    for &u in stack.iter() {
+                        let v = adj[u][next_edge[u] - 1];
+                        match_l[u] = v;
+                        match_r[v as usize] = u as i32;
+                    }
+                    break;
+                } else if dist[m as usize] == dist[l] + 1 {
+                    stack.push(m as usize);
+                }
+            }
+        }
+    }
+    (match_l, match_r)
+}
+
+/// Kuhn's augmenting-path matching, kept as the test oracle for
+/// [`hopcroft_karp`].
+#[cfg(test)]
+fn kuhn_matching(adj: &[Vec<i32>], nb: usize) -> (Vec<i32>, Vec<i32>) {
+    let mut match_a = vec![-1i32; adj.len()];
+    let mut match_b = vec![-1i32; nb];
+    for ai in 0..adj.len() {
+        let mut visited = vec![false; nb];
+        try_augment(ai as i32, adj, &mut match_a, &mut match_b, &mut visited);
+    }
+    (match_a, match_b)
+}
+
 /// Iterative augmenting-path search used by Kuhn's algorithm.
+#[cfg(test)]
 fn try_augment(
     start: i32,
     adj: &[Vec<i32>],
@@ -383,6 +474,35 @@ mod tests {
                 separator_state_score(&g, &best) <= separator_state_score(&g, &zero),
                 "seed {seed}"
             );
+        }
+    }
+
+    fn random_bipartite(seed: u64, na: usize, nb: usize, p: f64) -> Vec<Vec<i32>> {
+        let mut rng = SplitMix::new(seed);
+        (0..na)
+            .map(|_| {
+                (0..nb as i32)
+                    .filter(|_| (rng.next_u64() as f64 / u64::MAX as f64) < p)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hopcroft_karp_matches_kuhn_size() {
+        for seed in 0..200u64 {
+            let (na, nb) = (5 + (seed % 23) as usize, 3 + (seed % 17) as usize);
+            let adj = random_bipartite(seed, na, nb, 0.15);
+            let (ka, _) = kuhn_matching(&adj, nb);
+            let (ha, hb) = hopcroft_karp(&adj, nb);
+            let size = |m: &[i32]| m.iter().filter(|&&x| x >= 0).count();
+            assert_eq!(size(&ha), size(&ka), "seed {seed}");
+            for (a, &b) in ha.iter().enumerate() {
+                if b >= 0 {
+                    assert!(adj[a].contains(&b));
+                    assert_eq!(hb[b as usize], a as i32);
+                }
+            }
         }
     }
 

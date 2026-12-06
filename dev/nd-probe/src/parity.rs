@@ -94,6 +94,7 @@ pub fn apply_opt(o: &mut feral_metis::MetisOptions, kv: &str) -> anyhow::Result<
         "matching" => o.matching = v.parse()?,
         "sep_cover" => o.sep_cover = v.parse()?,
         "leaf_order" => o.leaf_order = v.parse()?,
+        "multisection" => o.multisection = v.parse()?,
         _ => anyhow::bail!("unknown option {k}"),
     }
     Ok(())
@@ -110,11 +111,18 @@ pub fn parse_seeds(s: &str) -> anyhow::Result<Vec<u64>> {
 
 /// Order every matrix with both METIS and the fork for each seed, print the
 /// table and the verdict.
+/// Per-seed cost when an ordering step picks the cheaper of nested
+/// dissection and AMD (deterministic, so one AMD cost for all seeds).
+pub fn cheaper_of(fork: &[f64], amd: f64) -> Vec<f64> {
+    fork.iter().map(|&f| f.min(amd)).collect()
+}
+
 pub fn run(
     matrices: &[std::path::PathBuf],
     seeds: &[u64],
     strict: &[&str],
     base: &feral_metis::MetisOptions,
+    choose_amd: bool,
 ) -> anyhow::Result<Verdict> {
     let mut rows = Vec::new();
     for path in matrices {
@@ -137,6 +145,19 @@ pub fn run(
             };
             let pf = crate::order::feral(&p, &opts)?;
             r.fork.push(crate::macs::l_macs(&p, &pf)?.1);
+        }
+        if choose_amd {
+            // AMD on the whole graph: the fork with dissection switched off.
+            let amd_opts = feral_metis::MetisOptions {
+                nd_to_amd_switch: u32::MAX,
+                ..base.clone()
+            };
+            let t0 = std::time::Instant::now();
+            let pa = crate::order::feral(&p, &amd_opts)?;
+            let amd_s = t0.elapsed().as_secs_f64();
+            let amd = crate::macs::l_macs(&p, &pa)?.1;
+            println!("  {} amd {amd:.4e} ({amd_s:.3} s)", r.matrix);
+            r.fork = cheaper_of(&r.fork, amd);
         }
         println!(
             "{:<16} n={:<9} metis {:.4e} [{:.4e}, {:.4e}]  fork {:.4e} [{:.4e}, {:.4e}]  ratio {:.4}{}",
@@ -179,6 +200,11 @@ mod tests {
             &[101., 103., 105., 107., 109.],
         )];
         assert!(verdict(&r, &["dc_100"]).pass);
+    }
+
+    #[test]
+    fn choose_amd_takes_the_cheaper_per_seed() {
+        assert_eq!(cheaper_of(&[5., 2., 7.], 4.), vec![4., 2., 4.]);
     }
 
     #[test]
