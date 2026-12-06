@@ -13,7 +13,11 @@
 //! work onto rayon or spawned threads, polls on those workers see *no*
 //! active interrupt, and the deadline silently stops working there. Code
 //! that goes parallel must capture the interrupt with [`current`] and
-//! re-install it on each worker with [`scope`]. Each ordering crate has a
+//! re-install it on each worker with [`scope`].
+//! A thread that waits in a rayon `join` or `par_iter` while it holds a scope
+//! can also run unrelated jobs it steals, so it should wait under a scope that
+//! never triggers (`scope(&Interrupt::none(), ..)`), as `feral-metis` does,
+//! or those jobs inherit its deadline. Each ordering crate has a
 //! `tests/interrupt_threads.rs` that uses the [`census`] to fail if an
 //! ordering polls from a thread with no scope while its caller has one, so
 //! such a change cannot slip in unnoticed.

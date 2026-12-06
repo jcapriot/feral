@@ -60,15 +60,16 @@ pub struct Collector {
 /// Run one ND bisection step (including `opts.nseps` runs) and return its
 /// labels with the chosen run's trace. The labels equal what nested
 /// dissection computes for the same graph, options and subproblem seed.
+/// Returns `Interrupted` if an active interrupt cut it short.
 pub fn traced_bisection(
     graph: &Graph,
     opts: &MetisOptions,
     seed: u64,
-) -> (Vec<u8>, BisectionTrace) {
+) -> Result<(Vec<u8>, BisectionTrace), OrderingError> {
     let mut t = BisectionTrace::default();
     let mut stats = MetisStats::default();
-    let labels = crate::node_nd::node_bisection(graph, opts, seed, &mut stats, Some(&mut t));
-    (labels, t)
+    let labels = crate::node_nd::node_bisection(graph, opts, seed, &mut stats, Some(&mut t))?;
+    Ok((labels, t))
 }
 
 /// Replay nested dissection on `pattern` and return `(depth, subgraph)` for
@@ -129,15 +130,15 @@ mod tests {
         let g = grid_graph(60);
         let opts = MetisOptions::default();
         let mut stats = crate::MetisStats::default();
-        let plain = crate::node_nd::node_bisection(&g, &opts, 7, &mut stats, None);
-        let (traced, _) = traced_bisection(&g, &opts, 7);
+        let plain = crate::node_nd::node_bisection(&g, &opts, 7, &mut stats, None).unwrap();
+        let (traced, _) = traced_bisection(&g, &opts, 7).unwrap();
         assert_eq!(plain, traced);
     }
 
     #[test]
     fn trace_is_consistent() {
         let g = grid_graph(60);
-        let (_, t) = traced_bisection(&g, &MetisOptions::default(), 3);
+        let (_, t) = traced_bisection(&g, &MetisOptions::default(), 3).unwrap();
         assert_eq!(t.part_a + t.part_b + t.final_sep, t.n);
         assert_eq!(t.best_initial, *t.initial_cuts.iter().min().unwrap());
         assert!(t.levels > 0 && t.coarsest_n < t.n);

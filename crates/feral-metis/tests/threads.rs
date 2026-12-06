@@ -177,6 +177,43 @@ fn interrupt_mid_run_at_8_threads() {
 }
 
 #[test]
+fn plain_calls_never_see_another_calls_deadline() {
+    // Review finding: a worker blocked in a feral join can steal an
+    // unrelated job (here the next item of the outer par_iter). That job
+    // must not run under the blocked call's interrupt.
+    let big = grid3(70, None);
+    let small = grid3(28, None);
+    let pb = CscPattern::new(big.0, &big.1, &big.2).unwrap();
+    let ps = CscPattern::new(small.0, &small.1, &small.2).unwrap();
+    let p = pool(4);
+    for round in 0..10 {
+        let bad: usize = p.install(|| {
+            (0..24)
+                .into_par_iter()
+                .map(|i| {
+                    if i % 3 == 0 {
+                        let d = Interrupt::after(std::time::Duration::from_millis(
+                            400 + 100 * (i as u64 % 5),
+                        ));
+                        let _ = metis_order_interruptible(&pb, &MetisOptions::default(), &d);
+                        0
+                    } else {
+                        // Started under someone else's deadline?
+                        let leaked = feral_ordering_core::interrupt::current()
+                            .is_some_and(|i| !i.is_inert());
+                        usize::from(leaked) + usize::from(metis_order(&ps).is_err())
+                    }
+                })
+                .sum()
+        });
+        assert_eq!(
+            bad, 0,
+            "round {round}: {bad} uninterruptible calls returned an error"
+        );
+    }
+}
+
+#[test]
 fn tiny_inputs_at_8_threads() {
     let complete: Vec<(usize, usize)> =
         (0..300).flat_map(|i| (0..i).map(move |j| (i, j))).collect();

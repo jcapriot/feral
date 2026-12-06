@@ -67,6 +67,15 @@ fn forwarded_interrupt() -> Interrupt {
     interrupt::current().unwrap_or_default()
 }
 
+/// Run a rayon fan-out with the calling thread's interrupt set to one that
+/// never triggers. While this thread waits in `join` or `par_iter`, rayon
+/// can have it run unrelated jobs it steals (another caller's outer
+/// `par_iter` item, say), and those must not inherit this call's deadline.
+/// Our own closures re-install the forwarded interrupt themselves.
+fn shielded<R>(f: impl FnOnce() -> R) -> R {
+    interrupt::scope(&Interrupt::none(), f)
+}
+
 impl MetisStats {
     fn merge(&mut self, o: &MetisStats) {
         self.n_levels += o.n_levels;
@@ -128,8 +137,10 @@ fn recurse(
     if ncc > 1 {
         let mut parts = Vec::with_capacity(ncc);
         let mut rest: &mut [i32] = out;
-        for c in 0..ncc {
-            let (sub, map) = extract_by_label(subgraph, &cc_label, c as i32);
+        for (c, (sub, map)) in split_components(subgraph, &cc_label, ncc)
+            .into_iter()
+            .enumerate()
+        {
             let map_to_orig: Vec<i32> = map.iter().map(|&local| vtx_map[local as usize]).collect();
             let (mine, tail) = std::mem::take(&mut rest).split_at_mut(sub.nvtxs as usize);
             rest = tail;
@@ -142,12 +153,14 @@ fn recurse(
         }
         if collect.is_none() && n >= PAR_CUTOFF {
             let intr = forwarded_interrupt();
-            let all: Vec<MetisStats> = parts
-                .into_par_iter()
-                .map(|(sub, map, mine, s)| {
-                    interrupt::scope(&intr, || recurse(&sub, &map, mine, opts, s, depth, None))
-                })
-                .collect::<Result<_, _>>()?;
+            let all: Vec<MetisStats> = shielded(|| {
+                parts
+                    .into_par_iter()
+                    .map(|(sub, map, mine, s)| {
+                        interrupt::scope(&intr, || recurse(&sub, &map, mine, opts, s, depth, None))
+                    })
+                    .collect::<Result<_, _>>()
+            })?;
             for s in &all {
                 stats.merge(s);
             }
@@ -172,7 +185,7 @@ fn recurse(
             c.subs.push((depth, subgraph.clone()));
         }
     }
-    let labels = node_bisection(subgraph, opts, seed, &mut stats, None);
+    let labels = node_bisection(subgraph, opts, seed, &mut stats, None)?;
     // Issue #246: an interrupted bisection returns early with labels that
     // may not match `subgraph`; never use them.
     feral_ordering_core::interrupt::check()?;
@@ -220,18 +233,20 @@ fn recurse(
     let seed_b = child_seed(seed, TAG_SIDE_B);
     let (sa, sb) = if collect.is_none() && n >= PAR_CUTOFF {
         let intr = forwarded_interrupt();
-        let (ra, rb) = rayon::join(
-            || {
-                interrupt::scope(&intr, || {
-                    recurse(&sub_a, &map_a, out_a, opts, seed_a, depth + 1, None)
-                })
-            },
-            || {
-                interrupt::scope(&intr, || {
-                    recurse(&sub_b, &map_b, out_b, opts, seed_b, depth + 1, None)
-                })
-            },
-        );
+        let (ra, rb) = shielded(|| {
+            rayon::join(
+                || {
+                    interrupt::scope(&intr, || {
+                        recurse(&sub_a, &map_a, out_a, opts, seed_a, depth + 1, None)
+                    })
+                },
+                || {
+                    interrupt::scope(&intr, || {
+                        recurse(&sub_b, &map_b, out_b, opts, seed_b, depth + 1, None)
+                    })
+                },
+            )
+        });
         (ra?, rb?)
     } else {
         let sa = recurse(
@@ -254,14 +269,14 @@ fn recurse(
 /// `opts.nseps` independent multilevel node bisections (run `k` seeded with
 /// `child_seed(seed, 0x100 + k)`), keeping the smallest separator weight and
 /// breaking ties toward the lower run index. With a trace, the chosen run's
-/// trace is returned.
+/// trace is returned. Returns `Interrupted` if any run was cut short.
 pub(crate) fn node_bisection(
     graph: &Graph,
     opts: &MetisOptions,
     seed: u64,
     stats: &mut MetisStats,
     trace: Option<&mut BisectionTrace>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, OrderingError> {
     let runs = opts.nseps.max(1) as u64;
     let want_trace = trace.is_some();
     let run = |k: u64| {
@@ -274,34 +289,66 @@ pub(crate) fn node_bisection(
             &mut st,
             want_trace.then_some(&mut t),
         );
-        (labels, t, st)
+        // Read the interrupt inside this run's scope, where it is still
+        // sticky; the scope's guard resets it when the run ends.
+        let interrupted = interrupt::poll();
+        (labels, t, st, interrupted)
     };
-    let results: Vec<(Vec<u8>, BisectionTrace, MetisStats)> =
-        if runs > 1 && graph.nvtxs as usize >= PAR_CUTOFF {
-            let intr = forwarded_interrupt();
+    let results: Vec<RunResult> = if runs > 1 && graph.nvtxs as usize >= PAR_CUTOFF {
+        let intr = forwarded_interrupt();
+        shielded(|| {
             (0..runs)
                 .into_par_iter()
                 .map(|k| interrupt::scope(&intr, || run(k)))
                 .collect()
-        } else {
-            (0..runs).map(run).collect()
-        };
+        })
+    } else {
+        (0..runs).map(run).collect()
+    };
+    let results = results
+        .into_iter()
+        .map(|(labels, t, st, interrupted)| {
+            let labels = if interrupted { Vec::new() } else { labels };
+            (labels, t, st)
+        })
+        .collect();
+    pick_best(graph, results, stats, trace)
+}
+
+type RunResult = (Vec<u8>, BisectionTrace, MetisStats, bool);
+
+/// Merge the runs' stats and pick the smallest separator (ties to the lower
+/// run). A run whose labels don't cover `graph` was cut short by an
+/// interrupt, and makes the whole step `Interrupted`, whatever the interrupt
+/// reads now (a cleared cancel flag, say).
+fn pick_best(
+    graph: &Graph,
+    results: Vec<(Vec<u8>, BisectionTrace, MetisStats)>,
+    stats: &mut MetisStats,
+    trace: Option<&mut BisectionTrace>,
+) -> Result<Vec<u8>, OrderingError> {
+    let n = graph.nvtxs as usize;
     let mut best: Option<(i64, Vec<u8>, BisectionTrace)> = None;
+    let mut cut_short = false;
     for (labels, t, st) in results {
         stats.merge(&st);
-        if feral_ordering_core::interrupt::poll() {
-            return labels;
+        if labels.len() != n {
+            cut_short = true;
+            continue;
         }
         let w = separator_weight(graph, &labels);
         if best.as_ref().is_none_or(|(bw, _, _)| w < *bw) {
             best = Some((w, labels, t));
         }
     }
-    let (_, labels, t) = best.expect("at least one run");
+    if cut_short || interrupt::poll() {
+        return Err(OrderingError::Interrupted);
+    }
+    let (_, labels, t) = best.ok_or(OrderingError::Interrupted)?;
     if let Some(out) = trace {
         *out = t;
     }
-    labels
+    Ok(labels)
 }
 
 /// One multilevel node bisection: coarsen, `niparts` initial bisections
@@ -556,8 +603,51 @@ fn connected_components(graph: &Graph) -> (Vec<i32>, usize) {
     (cc, ncc as usize)
 }
 
+/// Every component's induced subgraph and its `local -> parent` vertex map,
+/// in component order, in one O(n + m) pass. Equivalent to calling
+/// [`extract_by_label`] for each component, which costs O(n) per component
+/// and so O(n * ncc) when there are many (isolated DOFs, for example).
+fn split_components(graph: &Graph, label: &[i32], ncc: usize) -> Vec<(Graph, Vec<i32>)> {
+    let n = graph.nvtxs as usize;
+    let mut local_id: Vec<i32> = vec![0; n];
+    let mut maps: Vec<Vec<i32>> = vec![Vec::new(); ncc];
+    for v in 0..n {
+        let c = label[v] as usize;
+        local_id[v] = maps[c].len() as i32;
+        maps[c].push(v as i32);
+    }
+    maps.into_iter()
+        .map(|map| {
+            let mut xadj: Vec<i32> = Vec::with_capacity(map.len() + 1);
+            let mut adjncy: Vec<i32> = Vec::new();
+            let mut adjwgt: Vec<i32> = Vec::new();
+            let mut vwgt: Vec<i32> = Vec::with_capacity(map.len());
+            xadj.push(0);
+            for &orig in &map {
+                let v = orig as usize;
+                vwgt.push(graph.vwgt[v]);
+                // A vertex's neighbours are all in its own component.
+                for k in graph.xadj[v] as usize..graph.xadj[v + 1] as usize {
+                    adjncy.push(local_id[graph.adjncy[k] as usize]);
+                    adjwgt.push(graph.adjwgt[k]);
+                }
+                xadj.push(adjncy.len() as i32);
+            }
+            let g = Graph {
+                nvtxs: map.len() as i32,
+                xadj,
+                adjncy,
+                vwgt,
+                adjwgt,
+            };
+            (g, map)
+        })
+        .collect()
+}
+
 /// Extract the induced subgraph on the vertex set `{v : label[v] == c}`.
 /// Returns the subgraph and the mapping `local_id → original_id`.
+#[cfg(test)]
 fn extract_by_label(graph: &Graph, label: &[i32], c: i32) -> (Graph, Vec<i32>) {
     let n = graph.nvtxs as usize;
     let mut vtx_map: Vec<i32> = Vec::new();
@@ -847,8 +937,14 @@ mod tests {
                 nseps: 3,
                 ..MetisOptions::default()
             };
-            let s1 = crate::trace::traced_bisection(&g, &one, seed).1.final_sep;
-            let s3 = crate::trace::traced_bisection(&g, &three, seed).1.final_sep;
+            let s1 = crate::trace::traced_bisection(&g, &one, seed)
+                .unwrap()
+                .1
+                .final_sep;
+            let s3 = crate::trace::traced_bisection(&g, &three, seed)
+                .unwrap()
+                .1
+                .final_sep;
             assert!(
                 s3 <= s1,
                 "seed {seed}: nseps=3 separator {s3} > nseps=1 separator {s1}"
@@ -883,5 +979,58 @@ mod tests {
         check(300, &complete);
         // 40x40 grid plus 50 isolated vertices.
         check(1650, &grid_triples(40, 40));
+    }
+
+    #[test]
+    fn split_components_matches_extract_by_label() {
+        // A 20x20 grid, 30 isolated vertices, and a 5x5 grid, interleaved
+        // by relabelling so components aren't contiguous.
+        let mut t = grid_triples(20, 20);
+        t.extend(
+            grid_triples(5, 5)
+                .into_iter()
+                .map(|(a, b)| (a + 430, b + 430)),
+        );
+        let n = 455;
+        // 11 is coprime to 455 = 5 * 7 * 13.
+        let relabel = |v: usize| (v * 11) % n;
+        let t: Vec<(usize, usize)> = t
+            .into_iter()
+            .map(|(a, b)| (relabel(a), relabel(b)))
+            .collect();
+        let (cp, ri) = csc_from_triples(n, &t);
+        let pat = CscPattern::new(n, &cp, &ri).unwrap();
+        let g = Graph::from_csc_pattern(&pat).unwrap();
+        let (label, ncc) = connected_components(&g);
+        assert_eq!(ncc, 32);
+        let parts = split_components(&g, &label, ncc);
+        assert_eq!(parts.len(), ncc);
+        for (c, (sub, map)) in parts.iter().enumerate() {
+            let (want, want_map) = extract_by_label(&g, &label, c as i32);
+            assert_eq!(map, &want_map, "component {c} vertex map");
+            assert_eq!(
+                (sub.nvtxs, &sub.xadj, &sub.adjncy),
+                (want.nvtxs, &want.xadj, &want.adjncy)
+            );
+            assert_eq!((&sub.vwgt, &sub.adjwgt), (&want.vwgt, &want.adjwgt));
+        }
+    }
+
+    #[test]
+    fn pick_best_rejects_short_labels() {
+        // A run cut short by an interrupt returns coarse-level labels. Even
+        // if the interrupt no longer reads as triggered, they must never be
+        // used as a separator.
+        let (cp, ri) = csc_from_triples(100, &grid_triples(10, 10));
+        let g = Graph::from_csc_pattern(&CscPattern::new(100, &cp, &ri).unwrap()).unwrap();
+        let full = vec![PART_A; 100];
+        let short = vec![PART_B; 7];
+        let runs = vec![
+            (full, BisectionTrace::default(), MetisStats::default()),
+            (short, BisectionTrace::default(), MetisStats::default()),
+        ];
+        let mut stats = MetisStats::default();
+        let r = pick_best(&g, runs, &mut stats, None);
+        assert!(matches!(r, Err(OrderingError::Interrupted)));
     }
 }
