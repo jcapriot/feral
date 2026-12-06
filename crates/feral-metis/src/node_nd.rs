@@ -17,7 +17,8 @@
 
 use crate::coarsen::{coarsen, CoarsenCounters};
 use crate::fm_refine::{
-    refine_bisection, refine_separator, refine_separator_fm_with, separator_weight,
+    refine_bisection, refine_separator, refine_separator_fm_with, separator_state_score,
+    separator_weight,
 };
 use crate::graph::Graph;
 use crate::initial_partition::{initial_bisect_bfs, initial_bisect_ggp, PART_A, PART_B};
@@ -353,6 +354,70 @@ fn pick_best(
     Ok(labels)
 }
 
+/// Node-separator path of [`bisect`]: build the separator at the coarsest
+/// level from the edge bisection `labels`, then project and refine it at
+/// every uncoarsening level with `refine_separator_fm_with(.., mode)`.
+/// Follows METIS's structure (build the separator at the coarsest level,
+/// then FM-refine the separator itself at every level).
+fn uncoarsen_separator(
+    graph: &Graph,
+    levels: &[crate::coarsen::CoarseGraph],
+    mut labels: Vec<u8>,
+    opts: &MetisOptions,
+    mode: u32,
+    stats: &mut MetisStats,
+    mut trace: Option<&mut BisectionTrace>,
+) -> Vec<u8> {
+    let coarsest: &Graph = match levels.last() {
+        Some(cg) => &cg.graph,
+        None => graph,
+    };
+    construct_separator(coarsest, &mut labels);
+    stats.n_fm_passes += opts.fm_passes;
+    refine_separator_fm_with(
+        coarsest,
+        &mut labels,
+        opts.max_imbalance,
+        opts.fm_passes,
+        mode,
+    );
+    if let Some(t) = trace.as_deref_mut() {
+        t.sep_at_coarsest = separator_weight(coarsest, &labels) as usize;
+    }
+    for level_idx in (0..levels.len()).rev() {
+        // Issue #246: return at once — `labels` is sized for this level,
+        // and the caller discards it after its `interrupt::check()`.
+        if feral_ordering_core::interrupt::poll() {
+            return labels;
+        }
+        let cg = &levels[level_idx];
+        let prev_graph: &Graph = if level_idx == 0 {
+            graph
+        } else {
+            &levels[level_idx - 1].graph
+        };
+        let prev_n = prev_graph.nvtxs as usize;
+        let mut proj: Vec<u8> = vec![PART_A; prev_n];
+        for (v, p) in proj.iter_mut().enumerate().take(prev_n) {
+            *p = labels[cg.cmap[v] as usize];
+        }
+        labels = proj;
+        refine_separator_fm_with(
+            prev_graph,
+            &mut labels,
+            opts.max_imbalance,
+            opts.fm_passes,
+            mode,
+        );
+        stats.n_fm_passes += opts.fm_passes;
+        if let Some(t) = trace.as_deref_mut() {
+            t.sep_per_level
+                .push(separator_weight(prev_graph, &labels) as usize);
+        }
+    }
+    labels
+}
+
 /// One multilevel node bisection: coarsen, `niparts` initial bisections
 /// at the coarsest level (trial `t` seeded with `child_seed(seed, 0x200 + t)`),
 /// then uncoarsen with FM and build the node separator. Returns labels in
@@ -417,54 +482,32 @@ pub(crate) fn bisect(
     let mut labels = best_labels;
 
     if opts.node_refine {
-        // METIS's structure (`ometis.c` + `refine.c`): build the node
-        // separator at the *coarsest* level, then project and
-        // FM-refine the separator itself at every uncoarsening level.
-        // The projection below is label-agnostic, so `PART_SEP` rides
-        // down the hierarchy unchanged.
-        construct_separator(coarsest, &mut labels);
-        stats.n_fm_passes += opts.fm_passes;
-        refine_separator_fm_with(
-            coarsest,
-            &mut labels,
-            opts.max_imbalance,
-            opts.fm_passes,
-            opts.sep_balance,
-        );
-        if let Some(t) = trace.as_deref_mut() {
-            t.sep_at_coarsest = separator_weight(coarsest, &labels) as usize;
-        }
-        for level_idx in (0..levels.len()).rev() {
-            // Issue #246: return at once — `labels` is sized for this level,
-            // and the caller discards it after its `interrupt::check()`.
-            if feral_ordering_core::interrupt::poll() {
-                return labels;
-            }
-            let cg = &levels[level_idx];
-            let prev_graph: &Graph = if level_idx == 0 {
-                graph
+        if opts.sep_balance == 6 {
+            // Run the whole separator uncoarsening with one-sided (2) and
+            // two-sided (4) refinement and keep the better final state.
+            // The trace records only the final separator in this mode.
+            let one = uncoarsen_separator(graph, &levels, labels.clone(), opts, 2, stats, None);
+            let two = uncoarsen_separator(graph, &levels, labels, opts, 4, stats, None);
+            let labels = if separator_state_score(graph, &two) < separator_state_score(graph, &one)
+            {
+                two
             } else {
-                &levels[level_idx - 1].graph
+                one
             };
-            let prev_n = prev_graph.nvtxs as usize;
-            let mut proj: Vec<u8> = vec![PART_A; prev_n];
-            for (v, p) in proj.iter_mut().enumerate().take(prev_n) {
-                *p = labels[cg.cmap[v] as usize];
+            if let Some(t) = trace {
+                t.finish(graph, &labels);
             }
-            labels = proj;
-            refine_separator_fm_with(
-                prev_graph,
-                &mut labels,
-                opts.max_imbalance,
-                opts.fm_passes,
-                opts.sep_balance,
-            );
-            stats.n_fm_passes += opts.fm_passes;
-            if let Some(t) = trace.as_deref_mut() {
-                t.sep_per_level
-                    .push(separator_weight(prev_graph, &labels) as usize);
-            }
+            return labels;
         }
+        let labels = uncoarsen_separator(
+            graph,
+            &levels,
+            labels,
+            opts,
+            opts.sep_balance,
+            stats,
+            trace.as_deref_mut(),
+        );
         if let Some(t) = trace {
             t.finish(graph, &labels);
         }
@@ -1099,6 +1142,47 @@ mod tests {
                 "mode {mode}: balance {b:.3} worse than {b0:.3}"
             );
             assert!(s <= 1.10 * s0, "mode {mode}: separator {s} vs {s0}");
+        }
+    }
+
+    fn sep_score(g: &Graph, labels: &[u8]) -> (i64, i64) {
+        use crate::fm_refine::PART_SEP;
+        let w = |p: u8| -> i64 {
+            labels
+                .iter()
+                .zip(&g.vwgt)
+                .filter(|(l, _)| **l == p)
+                .map(|(_, &x)| x as i64)
+                .sum()
+        };
+        (w(PART_SEP), (w(PART_A) - w(PART_B)).abs())
+    }
+
+    /// Mode 6 runs the whole uncoarsening with mode 2 and with mode 4
+    /// and keeps the better final separator.
+    #[test]
+    fn best_of_both_chains_keeps_the_better_bisection() {
+        let n = 24;
+        let (cp, ri) = csc_from_triples(n * n, &grid_triples(n, n));
+        let pat = CscPattern::new(n * n, &cp, &ri).unwrap();
+        let g = Graph::from_csc_pattern(&pat).unwrap();
+        for seed in 0..6u64 {
+            let run = |mode: u32| {
+                let opts = MetisOptions {
+                    sep_balance: mode,
+                    coarsen_floor: 20,
+                    ..MetisOptions::default()
+                };
+                bisect(&g, &opts, seed, &mut MetisStats::default(), None)
+            };
+            let one = run(2);
+            let two = run(4);
+            let want = if sep_score(&g, &two) < sep_score(&g, &one) {
+                two
+            } else {
+                one
+            };
+            assert_eq!(run(6), want, "seed {seed}");
         }
     }
 }

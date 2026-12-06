@@ -27,6 +27,10 @@ enum Cmd {
         seed: u64,
         #[arg(long, default_value_t = 1)]
         nseps: u32,
+        /// MetisOptions overrides for the fork, as key=value (applied after
+        /// seed and nseps).
+        #[arg(long = "fork-opt")]
+        fork_opt: Vec<String>,
     },
     /// Goal 1 check: METIS vs the fork over several seeds on many matrices.
     Parity {
@@ -58,13 +62,22 @@ enum Cmd {
     },
 }
 
-/// Fork options for `macs`: defaults with the given seed and nseps.
-fn feral_opts(seed: u64, nseps: u32) -> feral_metis::MetisOptions {
-    feral_metis::MetisOptions {
+/// Fork options for `macs`: defaults with the given seed and nseps, then
+/// any `key=value` overrides.
+fn feral_opts(
+    seed: u64,
+    nseps: u32,
+    fork_opt: &[String],
+) -> anyhow::Result<feral_metis::MetisOptions> {
+    let mut o = feral_metis::MetisOptions {
         seed,
         nseps,
         ..Default::default()
+    };
+    for kv in fork_opt {
+        parity::apply_opt(&mut o, kv)?;
     }
+    Ok(o)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -74,13 +87,14 @@ fn main() -> anyhow::Result<()> {
             order,
             seed,
             nseps,
+            fork_opt,
         } => {
             let p = matrix::load(&matrix)?;
             let t0 = Instant::now();
             let perm = if order == "metis" {
                 order::metis(&p, seed as i32, nseps as i32)?
             } else {
-                order::feral(&p, &feral_opts(seed, nseps))?
+                order::feral(&p, &feral_opts(seed, nseps, &fork_opt)?)?
             };
             let order_s = t0.elapsed().as_secs_f64();
             let (l_entries, l_macs) = macs::l_macs(&p, &perm)?;
@@ -136,7 +150,14 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     #[test]
     fn macs_passes_nseps_to_feral() {
-        let o = super::feral_opts(4, 3);
+        let o = super::feral_opts(4, 3, &[]).unwrap();
         assert_eq!((o.seed, o.nseps), (4, 3));
+    }
+
+    #[test]
+    fn macs_applies_fork_opts() {
+        let kv = ["sep_balance=6".to_string(), "matching=2".to_string()];
+        let o = super::feral_opts(1, 3, &kv).unwrap();
+        assert_eq!((o.sep_balance, o.matching, o.nseps), (6, 2, 3));
     }
 }

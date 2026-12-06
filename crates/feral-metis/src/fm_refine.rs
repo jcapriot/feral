@@ -351,6 +351,10 @@ pub fn refine_separator_fm(
 ///   the better balanced one.
 /// - `4`: two-sided FM ([`refine_separator_fm_two_sided`]), states ranked
 ///   as in `2`.
+/// - `5`: run `2` and `4` from the same start and keep the better result
+///   by [`separator_state_score`].
+/// - `6` is handled one level up, in `node_nd::bisect` (both whole
+///   uncoarsening chains); here it refines as `2`.
 pub fn refine_separator_fm_with(
     graph: &Graph,
     labels: &mut [u8],
@@ -360,6 +364,15 @@ pub fn refine_separator_fm_with(
 ) -> i64 {
     if mode == 4 {
         return refine_separator_fm_two_sided(graph, labels, max_imbalance, max_passes);
+    }
+    if mode == 5 {
+        let mut two = labels.to_vec();
+        refine_separator_fm_two_sided(graph, &mut two, max_imbalance, max_passes);
+        refine_separator_fm_with(graph, labels, max_imbalance, max_passes, 2);
+        if separator_state_score(graph, &two) < separator_state_score(graph, labels) {
+            labels.copy_from_slice(&two);
+        }
+        return separator_weight(graph, labels);
     }
     let n = graph.nvtxs as usize;
     debug_assert_eq!(labels.len(), n);
@@ -392,6 +405,7 @@ pub fn refine_separator_fm_with(
     // Mode >= 1: after a pass toward the lighter side finds nothing, try
     // the heavier side once before stopping.
     let mut try_heavier = false;
+    let mode = if mode == 6 { 2 } else { mode };
 
     for pass in 0..max_passes {
         if feral_ordering_core::interrupt::poll() {
@@ -714,6 +728,14 @@ pub fn refine_separator_fm_two_sided(
         }
     }
     sep
+}
+
+/// Ranks a separator state, lower is better: separator weight, then the
+/// difference between the two side weights.
+pub fn separator_state_score(graph: &Graph, labels: &[u8]) -> (i64, i64) {
+    let a = part_weight(graph, labels, PART_A);
+    let b = part_weight(graph, labels, PART_B);
+    (separator_weight(graph, labels), (a - b).abs())
 }
 
 /// `[weight of v's PART_A neighbours, weight of v's PART_B neighbours]`.
@@ -1512,5 +1534,36 @@ mod tests {
             two_sided(&g, &mut b, 0.2, 10)
         );
         assert_eq!(a, b);
+    }
+
+    fn state_score(g: &Graph, labels: &[u8]) -> (i64, i64) {
+        let a = part_weight(g, labels, PART_A);
+        let b = part_weight(g, labels, PART_B);
+        (separator_weight(g, labels), (a - b).abs())
+    }
+
+    /// Mode 5 keeps whichever of mode 2 and mode 4 ends better, by
+    /// separator weight and then balance.
+    #[test]
+    fn best_of_both_keeps_the_better_state() {
+        let g = grid(14, 14);
+        let mut rng = SplitMix::new(11);
+        for trial in 0..10u32 {
+            let mut start = initial_bisect_ggp(&g, &mut rng, 98);
+            construct(&g, &mut start);
+            let mut one = start.clone();
+            refine_separator_fm_with(&g, &mut one, 0.2, 10, 2);
+            let mut two = start.clone();
+            refine_separator_fm_with(&g, &mut two, 0.2, 10, 4);
+            let want = if state_score(&g, &two) < state_score(&g, &one) {
+                two
+            } else {
+                one
+            };
+            let mut both = start;
+            let w = refine_separator_fm_with(&g, &mut both, 0.2, 10, 5);
+            assert_eq!(w, separator_weight(&g, &both));
+            assert_eq!(both, want, "trial {trial}");
+        }
     }
 }

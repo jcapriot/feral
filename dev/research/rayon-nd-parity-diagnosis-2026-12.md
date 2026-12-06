@@ -203,3 +203,33 @@ Parity, fork/METIS median multiply-add ratio, mode 2 balance:
 - Two-sided refinement is the first change that closes the regular-mesh gap. dc_100 drops below METIS in every variant, down to 0.69x with random ties and nseps 3 (wide seed spread, 1.67e12 to 2.40e12 multiply-adds).
 - It costs 7-13% on FDEM (the unstructured tetrahedral meshes) and a lot on vibrobox and t2dal. So one refinement isn't right for both kinds of graph.
 - The obvious next test is to run both refinements on each bisection and keep the better state, which costs about twice the refinement time.
+
+## Phase 3, step 5: both refinements per bisection (2026-12-05)
+
+Two ways to combine one-sided (mode 2) and two-sided (mode 4) refinement:
+
+- `sep_balance = 5` refines with both at every uncoarsening level, from the same projected state, and keeps the better state (separator weight, then balance).
+- `sep_balance = 6` runs the whole separator uncoarsening twice, once per refinement, and keeps the better final separator.
+
+| variant | dc_100 | fdem_70 | grid3d_60 | dc_70 | SiNa | vibrobox | cvxqp3 | geomean |
+|---|---|---|---|---|---|---|---|---|
+| mode 2 (default) | 1.075 | 1.032 | 1.129 | 1.082 | 1.253 | 1.302 | 1.051 | 0.981 |
+| mode 5 | 1.039 | 0.992 | 1.137 | 1.094 | 1.133 | 1.185 | 1.070 | 0.971 |
+| mode 6 | 0.901 | 1.018 | 0.975 | 0.899 | 1.032 | 1.126 | 1.067 | 0.932 |
+| mode 5, random ties, nseps 3 | 1.086 | 0.983 | 1.096 | 1.048 | 1.008 | 0.874 | 1.044 | 0.930 |
+| mode 6, random ties, nseps 3 | **0.669** | **0.987** | **0.816** | 0.899 | 1.027 | 0.897 | 1.060 | **0.902** |
+
+- Choosing level by level (mode 5) mostly follows one-sided, and loses most of the two-sided gain on the meshes. The better refinement only shows up over the whole chain.
+- Mode 6 with random ties and nseps 3 has no matrix above 1.06x METIS. Its only parity failures are the two strict matrices landing below METIS's best seed.
+
+Ordering time at 8 threads (P-cores), seed 1, 3 reps, against single-threaded C METIS:
+
+| | dc_100 order (s) | dc_100 multiply-adds | fdem_70 order (s) | fdem_70 multiply-adds |
+|---|---|---|---|---|
+| C METIS, nseps 1 | 4.71 | 2.65e12 | 6.28 | 3.87e12 |
+| C METIS, nseps 3 | 10.9 | 2.55e12 | 14.6 | 3.78e12 |
+| feral default | 1.53 | 2.89e12 | 2.12 | 3.98e12 |
+| feral mode 6 | 1.95 | 2.59e12 | 2.71 | 3.89e12 |
+| feral mode 6, random ties, nseps 3 | 5.1 | 1.70e12 | 6.3-7.4 | 3.63e12 |
+
+Mode 6 alone costs about 0.4-0.6 s and lands at METIS's factor cost. With random ties and nseps 3, ordering takes about as long as single-threaded METIS, and dc_100 needs 36% fewer multiply-adds than METIS (6% fewer on fdem_70).
