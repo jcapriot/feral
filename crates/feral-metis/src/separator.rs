@@ -22,7 +22,7 @@
 //!   Partitioning Irregular Graphs*, 1998 (§5).
 //! - METIS 5.2.0 `libmetis/separator.c::ConstructMinCoverSeparator`.
 
-use crate::fm_refine::PART_SEP;
+use crate::fm_refine::{separator_state_score, PART_SEP};
 use crate::graph::Graph;
 use crate::initial_partition::{PART_A, PART_B};
 
@@ -31,6 +31,22 @@ use crate::initial_partition::{PART_A, PART_B};
 ///
 /// Returns the number of separator vertices.
 pub fn construct_separator(graph: &Graph, labels: &mut [u8]) -> usize {
+    construct_separator_with(graph, labels, 0)
+}
+
+/// [`construct_separator`] with a choice of minimum vertex cover
+/// (`MetisOptions::sep_cover`):
+///
+/// - `0`: Konig's construction from the unmatched A-boundary vertices,
+///   which takes as many cover vertices from B as it can.
+/// - `1`: also build the cover from the unmatched B-boundary vertices
+///   (the other extreme of the Dulmage-Mendelsohn decomposition of the
+///   crossing-edge graph, Pothen & Fan 1990) and keep whichever of the two
+///   has the lower (separator weight, imbalance) by
+///   [`crate::fm_refine::separator_state_score`]. Both have the same
+///   number of vertices, but at the coarsest level their weights and the
+///   balance they leave can differ.
+pub fn construct_separator_with(graph: &Graph, labels: &mut [u8], cover: u32) -> usize {
     let n = graph.nvtxs as usize;
     debug_assert_eq!(labels.len(), n);
 
@@ -106,43 +122,96 @@ pub fn construct_separator(graph: &Graph, labels: &mut [u8]) -> usize {
     //    alternately walk unmatched edges (A→B) and matched edges (B→A).
     //    Let Z be the set of reachable vertices.
     //    Min vertex cover = (A \ Z) ∪ (B ∩ Z).
-    let mut in_z_a: Vec<bool> = vec![false; na];
-    let mut in_z_b: Vec<bool> = vec![false; nb];
-    let mut stack: Vec<i32> = Vec::new();
-    for ai in 0..na {
-        if match_a[ai] < 0 {
-            in_z_a[ai] = true;
-            stack.push(ai as i32);
+    let (in_z_a, in_z_b) = konig_reach(&adj, &match_a, &match_b, nb);
+    let cover_a: Vec<i32> = a_list
+        .iter()
+        .zip(&in_z_a)
+        .filter(|(_, z)| !**z)
+        .map(|(&v, _)| v)
+        .chain(
+            b_list
+                .iter()
+                .zip(&in_z_b)
+                .filter(|(_, z)| **z)
+                .map(|(&v, _)| v),
+        )
+        .collect();
+    if cover == 0 {
+        return mark(labels, &cover_a);
+    }
+
+    // The mirror image from the unmatched B-vertices:
+    // cover = (B \ Z') ∪ (A ∩ Z').
+    let mut adj_b: Vec<Vec<i32>> = vec![Vec::new(); nb];
+    for (ai, nbrs) in adj.iter().enumerate() {
+        for &bi in nbrs {
+            adj_b[bi as usize].push(ai as i32);
         }
     }
-    while let Some(ai) = stack.pop() {
-        for &bi in &adj[ai as usize] {
-            if !in_z_b[bi as usize] {
-                in_z_b[bi as usize] = true;
-                let m = match_b[bi as usize];
-                if m >= 0 && !in_z_a[m as usize] {
-                    in_z_a[m as usize] = true;
+    let (in_zb_b, in_zb_a) = konig_reach(&adj_b, &match_b, &match_a, na);
+    let cover_b: Vec<i32> = b_list
+        .iter()
+        .zip(&in_zb_b)
+        .filter(|(_, z)| !**z)
+        .map(|(&v, _)| v)
+        .chain(
+            a_list
+                .iter()
+                .zip(&in_zb_a)
+                .filter(|(_, z)| **z)
+                .map(|(&v, _)| v),
+        )
+        .collect();
+    let mut with_b = labels.to_vec();
+    mark(&mut with_b, &cover_b);
+    let k = mark(labels, &cover_a);
+    if separator_state_score(graph, &with_b) < separator_state_score(graph, labels) {
+        labels.copy_from_slice(&with_b);
+        return cover_b.len();
+    }
+    k
+}
+
+/// Relabel `cover` as separator and return its size.
+fn mark(labels: &mut [u8], cover: &[i32]) -> usize {
+    for &v in cover {
+        labels[v as usize] = PART_SEP;
+    }
+    cover.len()
+}
+
+/// Vertices reachable from the unmatched left vertices by alternating
+/// paths (unmatched edge left to right, matched edge right to left).
+/// Returns (left reached, right reached).
+fn konig_reach(
+    adj: &[Vec<i32>],
+    match_l: &[i32],
+    match_r: &[i32],
+    nr: usize,
+) -> (Vec<bool>, Vec<bool>) {
+    let nl = adj.len();
+    let mut in_l = vec![false; nl];
+    let mut in_r = vec![false; nr];
+    let mut stack: Vec<i32> = Vec::new();
+    for l in 0..nl {
+        if match_l[l] < 0 {
+            in_l[l] = true;
+            stack.push(l as i32);
+        }
+    }
+    while let Some(l) = stack.pop() {
+        for &r in &adj[l as usize] {
+            if !in_r[r as usize] {
+                in_r[r as usize] = true;
+                let m = match_r[r as usize];
+                if m >= 0 && !in_l[m as usize] {
+                    in_l[m as usize] = true;
                     stack.push(m);
                 }
             }
         }
     }
-
-    // 6. Mark cover vertices as separator.
-    let mut sep_count: usize = 0;
-    for (ai, &v) in a_list.iter().enumerate() {
-        if !in_z_a[ai] {
-            labels[v as usize] = PART_SEP;
-            sep_count += 1;
-        }
-    }
-    for (bi, &v) in b_list.iter().enumerate() {
-        if in_z_b[bi] {
-            labels[v as usize] = PART_SEP;
-            sep_count += 1;
-        }
-    }
-    sep_count
+    (in_l, in_r)
 }
 
 /// Iterative augmenting-path search used by Kuhn's algorithm.
@@ -262,6 +331,59 @@ mod tests {
         let sep_count = construct_separator(&g, &mut labels);
         assert!(sep_count > 0, "expected non-trivial separator");
         assert!(is_valid_separator(&g, &labels));
+    }
+
+    fn path(n: usize) -> Graph {
+        let t: Vec<(usize, usize)> = (0..n - 1).map(|i| (i, i + 1)).collect();
+        let (cp, ri) = csc_from_triples(n, &t);
+        let pat = CscPattern::new(n, &cp, &ri).unwrap();
+        Graph::from_csc_pattern(&pat).unwrap()
+    }
+
+    #[test]
+    fn default_cover_takes_the_a_side() {
+        // P_7 with A = {0, 1}, B = {2..6}: both covers have one vertex,
+        // and Konig from the A side always takes vertex 1.
+        let g = path(7);
+        let mut labels: Vec<u8> = (0..7)
+            .map(|v| if v < 2 { PART_A } else { PART_B })
+            .collect();
+        construct_separator_with(&g, &mut labels, 0);
+        assert_eq!(labels[1], PART_SEP);
+        assert_eq!(labels[2], PART_B);
+    }
+
+    #[test]
+    fn best_cover_picks_the_better_balanced_side() {
+        // Same cut: taking vertex 2 leaves 2 | 4 instead of 1 | 5.
+        let g = path(7);
+        let mut labels: Vec<u8> = (0..7)
+            .map(|v| if v < 2 { PART_A } else { PART_B })
+            .collect();
+        let k = construct_separator_with(&g, &mut labels, 1);
+        assert_eq!(k, 1);
+        assert_eq!((labels[1], labels[2]), (PART_A, PART_SEP));
+        assert!(is_valid_separator(&g, &labels));
+    }
+
+    #[test]
+    fn best_cover_never_heavier_and_always_valid() {
+        use crate::fm_refine::separator_state_score;
+        let g = grid(12, 12);
+        let total: i64 = g.vwgt.iter().map(|&w| w as i64).sum();
+        for seed in 0..20u64 {
+            let mut rng = SplitMix::new(seed);
+            let init = initial_bisect_ggp(&g, &mut rng, total / 2);
+            let mut zero = init.clone();
+            construct_separator_with(&g, &mut zero, 0);
+            let mut best = init.clone();
+            construct_separator_with(&g, &mut best, 1);
+            assert!(is_valid_separator(&g, &best), "seed {seed}");
+            assert!(
+                separator_state_score(&g, &best) <= separator_state_score(&g, &zero),
+                "seed {seed}"
+            );
+        }
     }
 
     #[test]

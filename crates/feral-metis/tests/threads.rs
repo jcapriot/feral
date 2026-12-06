@@ -153,6 +153,23 @@ fn same_perm_as_serial_path() {
 }
 
 #[test]
+fn leaf_and_cover_options_same_perm_any_thread_count() {
+    let g = grid3(30, Some(7));
+    for (leaf_order, sep_cover) in [(1, 0), (0, 1), (1, 1)] {
+        let opts = MetisOptions {
+            leaf_order,
+            sep_cover,
+            ..Default::default()
+        };
+        let base = order_in(1, &g, &opts);
+        let mut sorted = base.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..g.0 as i32).collect::<Vec<_>>());
+        assert_eq!(order_in(8, &g, &opts), base, "{leaf_order} {sep_cover}");
+    }
+}
+
+#[test]
 fn nested_in_pool() {
     let g = grid3(24, None);
     let pat = CscPattern::new(g.0, &g.1, &g.2).unwrap();

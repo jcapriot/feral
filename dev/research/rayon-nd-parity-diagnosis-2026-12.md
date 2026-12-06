@@ -269,3 +269,40 @@ Following Ashcraft (1995) and Ost, Schulz & Strash (2021), `nd-probe reduce` cou
 - aug3dcqp and bratu3d have real degree-1 and degree-2 structure, which would cut ordering time, but feral is already at or below METIS on both.
 
 The next candidates for the remaining irregular matrices are the leaf orderings with boundary knowledge (multisection, Ashcraft & Liu 1998, and halo minimum degree, Hendrickson & Rothberg 1998, Pellegrini), and picking among the minimum vertex covers with the Dulmage-Mendelsohn decomposition (Pothen & Fan 1990).
+
+## Phase 3, step 8: separator cover choice and halo leaves (2026-12-06)
+
+Two options, both off by default, run on top of the new defaults (mode 6, random ties, nseps 3), 17 matrices, 5 seeds, 4 threads each:
+
+- `sep_cover = 1` builds both extreme minimum vertex covers of the crossing-edge graph at the coarsest level (Konig from the A side and from the B side, the two ends of the Dulmage-Mendelsohn decomposition, Pothen & Fan 1990) and keeps the one with the lower (separator weight, imbalance).
+- `leaf_order = 1` orders each leaf by exact minimum degree on the leaf plus its halo (its neighbors in the original graph, all in ancestor separators), eliminating only leaf vertices (Hendrickson & Rothberg 1998, Pellegrini, Roman & Amestoy 2000). The default orders each leaf with AMD on its own.
+
+| matrix | default | `sep_cover = 1` | `leaf_order = 1` | both |
+|---|---|---|---|---|
+| dc_100 | 0.669 | 0.768 | 0.669 | 0.768 |
+| fdem_70 | 0.987 | 0.985 | 0.987 | 0.985 |
+| grid3d_60 | 0.816 | 0.816 | 0.816 | 0.816 |
+| bloweybq | 0.997 | 0.997 | 0.983 | 0.983 |
+| linverse | 1.001 | 1.001 | 1.050 | 1.050 |
+| SiNa | 1.027 | 1.027 | 1.023 | 1.023 |
+| t2dal | 1.033 | 1.032 | **0.960** | 0.961 |
+| vibrobox | 0.897 | 0.899 | 0.889 | 0.890 |
+| cvxqp3 | 1.060 | 1.058 | 1.055 | 1.053 |
+| ncvxqp1 | 1.013 | 1.014 | 1.009 | 1.010 |
+| geomean | 0.902 | 0.903 | **0.898** | 0.899 |
+
+- The cover choice is noise on everything except dc_100, where it moves the median from 0.67 to 0.77 (the seeds land on different separators). Not worth keeping on.
+- Halo leaves don't change the meshes (leaves are under 0.5% of their work) and help the small irregular matrices a little, t2dal most (7%). linverse gets 5% worse (exact minimum degree with lowest-index ties against AMD on a 3.7e5 multiply-add matrix). They add about 0.3 s (7%) to dc_100's ordering at 8 threads.
+
+Multisection (Ashcraft & Liu 1998) replaces the bottom of the dissection with minimum degree, so it helps where minimum degree beats nested dissection. On the matrices still behind METIS it doesn't (seed 1, multiply-adds against METIS's):
+
+| matrix | AMD alone | feral, nseps 3 |
+|---|---|---|
+| cvxqp3 | 4.21x | 1.02x |
+| ncvxqp1 | 4.11x | 0.96x |
+| SiNa | 2.59x | 0.96x |
+| t2dal | 1.20x | 1.03x |
+| vibrobox | 1.17x | 1.06x |
+| linverse | **0.37x** | 1.00x |
+
+So multisection was not built. The one matrix where minimum degree wins, linverse, wins by 2.7x over both METIS and feral, which points to choosing between AMD and nested dissection by predicted factor cost (cheap with the column counts rivrs already computes) rather than to multisection.
