@@ -162,3 +162,26 @@ Backward errors are 0.7-1.7e-15 with no delayed pivots. The FDEM factor is now l
 The inherited halo is the same within 0.4% everywhere, so separator placement relative to the parent's halo isn't what's left (finding 4's longer columns come from somewhere else). What does differ is separator size below the top: feral's are 2-4% larger on dc_100 at depths 2-4 and up to 10% larger on the grid at depth 3, while fdem_70 is level. That matches where the gap remains (dc and the grid behind, FDEM close), and it compounds over the roughly 12 levels of the recursion.
 
 So the next candidate is bisection quality on the mid-size subgraphs (10k-600k vertices). feral's node refinement is one-sided: each pass moves separator vertices into one side only. A two-sided node FM (Karypis & Kumar 1998 describe node-based FM where a separator vertex can move to either side, taking the better gain) is the most direct thing to try next.
+
+## Phase 3, step 3: METIS manual defaults (2026-12-05)
+
+The METIS 5.1 manual (Apache-2.0, documentation only, no source read) lists these `ndmetis` defaults: one-sided node refinement (`-rtype=1sided`), imbalance 1.03 (`-ufactor=30`), random matching (`-ctype=rm`), compression of identical rows on, 10 refinement iterations, one separator per level. feral already refines one-sided, so two-sided node FM is not what METIS does by default and was set aside. The other three differ from feral (imbalance 1.20, sorted heavy-edge matching, no compression).
+
+feral's SHEM breaks ties between equally heavy neighbors by lowest id. At the finest level of a regular mesh every edge weight is 1, so the matching runs along one axis (54 horizontal vs 135 vertical pairs on a 20x20 grid). `MetisOptions::matching` (default 0, unchanged) adds random matching (1) and SHEM with random ties (2).
+
+Parity, fork/METIS median multiply-add ratio, mode 2 balance:
+
+| variant | dc_100 | fdem_70 | grid3d_60 | dc_40 | SiNa | vibrobox | geomean |
+|---|---|---|---|---|---|---|---|
+| default (control rerun) | 1.075 | 1.032 | 1.129 | 1.108 | 1.253 | 1.302 | 0.981 |
+| max_imbalance 0.03 | 1.114 | 1.015 | 1.188 | | 1.055 | 1.463 | 1.009 |
+| random matching | 1.071 | 1.068 | 1.103 | 1.095 | 2.677 | 1.839 | 1.068 |
+| random matching, nseps 3 | 1.083 | 0.983 | 1.077 | 0.983 | 4.414 | 0.833 | 1.019 |
+| SHEM random ties | 1.065 | 1.025 | 1.102 | 1.131 | 2.138 | 1.174 | 1.017 |
+| SHEM random ties, nseps 3 | 1.108 | 0.985 | 1.087 | 1.073 | 1.029 | 0.900 | **0.944** |
+| SHEM lowest-id ties, nseps 3 (step 1) | 1.101 | 1.008 | 1.177 | 1.131 | 1.042 | 0.933 | 0.956 |
+
+- The 1.03 imbalance makes the meshes worse, as in finding 3.
+- Random ties fix the grid (1.18 to 1.09 at nseps 3) without the damage random matching does on SiNa. SiNa's single-separator results swing a lot by seed under either random variant, and nseps 3 settles them.
+- SHEM random ties with nseps 3 fails only dc_100 (1.108) and fdem_70, and fdem_70 fails by being below METIS's best seed (0.985). The strict rule should probably only reject medians above METIS's max.
+- dc_100 sits at 1.07-1.11 in every variant tried so far, so its gap has another cause.

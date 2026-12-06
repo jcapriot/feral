@@ -55,9 +55,35 @@ pub fn coarsen_level(
     two_hop_threshold: f64,
     counters: &mut CoarsenCounters,
 ) -> CoarseGraph {
+    coarsen_level_with(fine, rng, two_hop_threshold, 0, counters)
+}
+
+/// [`coarsen_level`] with a choice of matching (`MetisOptions::matching`):
+///
+/// - `0`: SHEM, ties between equally heavy neighbors go to the lowest id.
+/// - `1`: random matching (RM, Karypis & Kumar 1998 §3.1). Vertices are
+///   visited in a seeded random order and each unmatched vertex pairs
+///   with a uniformly random unmatched neighbor, ignoring edge weights.
+/// - `2`: SHEM, ties go to a uniformly random neighbor among the
+///   heaviest.
+///
+/// On a regular mesh every edge weight is 1 at the finest level, so the
+/// lowest-id tie-break pairs vertices mostly along one axis. Modes 1
+/// and 2 pair them in every direction.
+pub fn coarsen_level_with(
+    fine: &Graph,
+    rng: &mut SplitMix,
+    two_hop_threshold: f64,
+    matching: u32,
+    counters: &mut CoarsenCounters,
+) -> CoarseGraph {
     let n = fine.nvtxs as usize;
     let mut match_: Vec<i32> = vec![UNMATCHED; n];
     let mut cmap: Vec<i32> = vec![-1; n];
+    if matching == 1 {
+        let cnvtxs = random_match_pass(fine, rng, &mut match_, &mut cmap);
+        return finish_level(fine, match_, cmap, cnvtxs, two_hop_threshold, counters);
+    }
 
     // --- Pass 1: SHEM ---
     // Sorted Heavy-Edge Matching: visit vertices in ascending degree
@@ -84,15 +110,28 @@ pub fn coarsen_level(
         let hi = fine.xadj[vu + 1] as usize;
         let mut best: i32 = -1;
         let mut best_w: i32 = -1;
+        let mut ties: u64 = 0;
         for k in lo..hi {
             let u = fine.adjncy[k];
             if match_[u as usize] != UNMATCHED {
                 continue;
             }
             let w = fine.adjwgt[k];
-            // Tie-break: strictly greater weight wins; on ties pick
-            // the lower vertex id (matches METIS SHEM).
-            if w > best_w || (w == best_w && (best < 0 || u < best)) {
+            if matching == 2 {
+                // Reservoir-sample uniformly among the heaviest.
+                if w > best_w {
+                    best = u;
+                    best_w = w;
+                    ties = 1;
+                } else if w == best_w {
+                    ties += 1;
+                    if rng.gen_range(ties) == 0 {
+                        best = u;
+                    }
+                }
+            } else if w > best_w || (w == best_w && (best < 0 || u < best)) {
+                // Tie-break: strictly greater weight wins; on ties pick
+                // the lower vertex id (matches METIS SHEM).
                 best = u;
                 best_w = w;
             }
@@ -111,16 +150,65 @@ pub fn coarsen_level(
         cnvtxs += 1;
     }
 
-    // --- Pass 2: 2-hop fallback, only if reduction is poor ---
+    finish_level(fine, match_, cmap, cnvtxs, two_hop_threshold, counters)
+}
+
+/// 2-hop fallback (only if the reduction is poor), then contraction.
+fn finish_level(
+    fine: &Graph,
+    mut match_: Vec<i32>,
+    mut cmap: Vec<i32>,
+    mut cnvtxs: i32,
+    two_hop_threshold: f64,
+    counters: &mut CoarsenCounters,
+) -> CoarseGraph {
     let reduction_ratio = cnvtxs as f64 / fine.nvtxs.max(1) as f64;
     if reduction_ratio > two_hop_threshold && fine.nvtxs >= 4 {
         counters.n_two_hop_fallbacks += 1;
         cnvtxs = two_hop_pass(fine, &mut match_, &mut cmap);
     }
-
-    // --- Contract ---
     let graph = contract(fine, &cmap, cnvtxs);
     CoarseGraph { graph, cmap }
+}
+
+/// Random matching pass. Returns the number of coarse vertices.
+fn random_match_pass(
+    fine: &Graph,
+    rng: &mut SplitMix,
+    match_: &mut [i32],
+    cmap: &mut [i32],
+) -> i32 {
+    let mut order: Vec<i32> = (0..fine.nvtxs).collect();
+    rng.shuffle(&mut order);
+    let mut cnvtxs: i32 = 0;
+    let mut cands: Vec<i32> = Vec::new();
+    for &v in &order {
+        let vu = v as usize;
+        if match_[vu] != UNMATCHED {
+            continue;
+        }
+        let lo = fine.xadj[vu] as usize;
+        let hi = fine.xadj[vu + 1] as usize;
+        cands.clear();
+        cands.extend(
+            fine.adjncy[lo..hi]
+                .iter()
+                .copied()
+                .filter(|&u| match_[u as usize] == UNMATCHED),
+        );
+        if cands.is_empty() {
+            match_[vu] = v;
+            cmap[vu] = cnvtxs;
+        } else {
+            let u = cands[rng.gen_range(cands.len() as u64) as usize];
+            match_[vu] = u;
+            match_[u as usize] = v;
+            cmap[vu] = cnvtxs;
+            cmap[u as usize] = cnvtxs;
+        }
+        cnvtxs += 1;
+    }
+    cnvtxs
 }
 
 /// Run `coarsen_level` in a loop until the graph is small enough or
@@ -144,7 +232,13 @@ pub fn coarsen(
         if feral_ordering_core::interrupt::poll() {
             break;
         }
-        let level = coarsen_level(cur, rng, opts.two_hop_ratio_threshold, counters);
+        let level = coarsen_level_with(
+            cur,
+            rng,
+            opts.two_hop_ratio_threshold,
+            opts.matching,
+            counters,
+        );
         let new_nvtxs = level.graph.nvtxs;
         if new_nvtxs == 0 || new_nvtxs as f64 > 0.95 * prev_nvtxs as f64 {
             // Stalled: this level made <5% progress, so stop. Keep it
@@ -378,6 +472,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Count matched pairs on a row-major `nx`-wide grid by direction.
+    fn pair_directions(cg: &CoarseGraph, nx: i32) -> (usize, usize) {
+        let mut by_coarse: std::collections::HashMap<i32, Vec<i32>> = Default::default();
+        for (v, &c) in cg.cmap.iter().enumerate() {
+            by_coarse.entry(c).or_default().push(v as i32);
+        }
+        let (mut horiz, mut vert) = (0, 0);
+        for members in by_coarse.values() {
+            if let [a, b] = members[..] {
+                if (a - b).abs() == 1 {
+                    horiz += 1;
+                } else if (a - b).abs() == nx {
+                    vert += 1;
+                }
+            }
+        }
+        (horiz, vert)
+    }
+
+    #[test]
+    fn random_matching_is_isotropic_on_grid() {
+        let g = grid(20, 20);
+        let mut ctr = CoarsenCounters::default();
+        let shem = coarsen_level(&g, &mut SplitMix::new(3), 0.85, &mut ctr);
+        let rm = coarsen_level_with(&g, &mut SplitMix::new(3), 0.85, 1, &mut ctr);
+        let rt = coarsen_level_with(&g, &mut SplitMix::new(3), 0.85, 2, &mut ctr);
+        assert_valid_coarse(&g, &rt);
+        let (th, tv) = pair_directions(&rt, 20);
+        eprintln!("shem random ties horiz {th} vert {tv}");
+        assert!(
+            th.min(tv) as f64 / (th + tv) as f64 >= 0.35,
+            "random ties should mix directions, got {th} / {tv}"
+        );
+        assert_valid_coarse(&g, &rm);
+        assert!(rm.graph.nvtxs as f64 <= 0.70 * g.nvtxs as f64);
+        let (sh, sv) = pair_directions(&shem, 20);
+        let (rh, rv) = pair_directions(&rm, 20);
+        eprintln!("shem horiz {sh} vert {sv} | random horiz {rh} vert {rv}");
+        let lo = rh.min(rv) as f64 / (rh + rv) as f64;
+        assert!(
+            lo >= 0.35,
+            "random matching should mix directions, got {rh} / {rv}"
+        );
     }
 
     #[test]
