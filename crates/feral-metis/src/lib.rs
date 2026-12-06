@@ -164,6 +164,10 @@ pub struct MetisOptions {
     /// without flipping `dense_quotient_enabled` (useful for
     /// regression sweeps).
     pub dense_quotient_threshold: Option<usize>,
+    /// Independent multilevel node bisections per ND step, keeping the
+    /// smallest separator; ties go to the lower run index (METIS's
+    /// `METIS_OPTION_NSEPS`). `0` is treated as 1. Defaults to 1.
+    pub nseps: u32,
 }
 
 impl Default for MetisOptions {
@@ -179,6 +183,7 @@ impl Default for MetisOptions {
             node_refine: true,
             dense_quotient_enabled: false,
             dense_quotient_threshold: None,
+            nseps: 1,
         }
     }
 }

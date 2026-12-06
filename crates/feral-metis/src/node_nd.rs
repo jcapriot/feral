@@ -35,99 +35,108 @@ pub(crate) fn nd_order(
     nd_order_collect(pattern, opts, stats, None)
 }
 
+/// Seed for a child task, a pure function of the parent's seed and a tag.
+/// Every random choice in nested dissection derives from `opts.seed`
+/// through this, so the ordering doesn't depend on the order in which
+/// subproblems run.
+///
+/// Tags: run `k` of `nseps` is `0x100 + k`, initial trial `t` is
+/// `0x200 + t`, side A is 1, side B is 2, connected component `c` is
+/// `0x1000 + c`.
+pub(crate) fn child_seed(parent: u64, tag: u64) -> u64 {
+    SplitMix::new(parent ^ tag.wrapping_mul(0xD1B5_4A32_D192_ED03)).next_u64()
+}
+
+const TAG_SIDE_A: u64 = 1;
+const TAG_SIDE_B: u64 = 2;
+const TAG_NSEPS: u64 = 0x100;
+pub(crate) const TAG_TRIAL: u64 = 0x200;
+const TAG_COMPONENT: u64 = 0x1000;
+
+impl MetisStats {
+    fn merge(&mut self, o: &MetisStats) {
+        self.n_levels += o.n_levels;
+        self.n_components += o.n_components;
+        self.n_separator_vertices += o.n_separator_vertices;
+        self.n_fm_passes += o.n_fm_passes;
+        self.n_two_hop_fallbacks += o.n_two_hop_fallbacks;
+        self.n_amd_leaf_calls += o.n_amd_leaf_calls;
+    }
+}
+
 /// [`nd_order`], optionally recording the subproblems that reach multilevel
 /// bisection (for `trace::nd_subproblems`).
 pub(crate) fn nd_order_collect(
     pattern: &CscPattern<'_>,
     opts: &MetisOptions,
     stats: &mut MetisStats,
-    mut collect: Option<&mut Collector>,
+    collect: Option<&mut Collector>,
 ) -> Result<Vec<i32>, OrderingError> {
     let graph = Graph::from_csc_pattern(pattern)?;
     let n = graph.nvtxs as usize;
-    let mut iperm: Vec<i32> = vec![-1; n];
-    let mut rng = SplitMix::new(opts.seed);
+    let (_, ncc) = connected_components(&graph);
 
-    // Top-level: walk connected components.
-    let (cc_label, ncc) = connected_components(&graph);
+    let identity: Vec<i32> = (0..n as i32).collect();
+    let mut perm: Vec<i32> = vec![-1; n];
+    let sub = recurse(&graph, &identity, &mut perm, opts, opts.seed, 0, collect)?;
+    stats.merge(&sub);
     stats.n_components = ncc as u32;
-
-    let mut offset: usize = 0;
-    for c in 0..ncc {
-        let (sub, vtx_map) = extract_by_label(&graph, &cc_label, c as i32);
-        let count = sub.nvtxs as usize;
-        if count > 0 {
-            recurse(
-                &sub,
-                &vtx_map,
-                offset,
-                &mut iperm,
-                opts,
-                &mut rng,
-                stats,
-                0,
-                collect.as_deref_mut(),
-            )?;
-        }
-        offset += count;
-    }
-    debug_assert_eq!(offset, n);
-
-    // Invert iperm → perm.
-    invert_iperm(&iperm, n)
+    check_permutation(&perm)?;
+    Ok(perm)
 }
 
-#[allow(clippy::too_many_arguments)] // rewritten with a context in the rayon task
+/// Order `subgraph` into `out` (one slot per vertex, new-to-old in original
+/// vertex ids via `vtx_map`). Returns the stats of this subtree.
 fn recurse(
     subgraph: &Graph,
     vtx_map: &[i32],
-    offset: usize,
-    iperm: &mut [i32],
+    out: &mut [i32],
     opts: &MetisOptions,
-    rng: &mut SplitMix,
-    stats: &mut MetisStats,
+    seed: u64,
     depth: usize,
     mut collect: Option<&mut Collector>,
-) -> Result<(), OrderingError> {
+) -> Result<MetisStats, OrderingError> {
     // Issue #246: one interrupt check per recursion node.
     feral_ordering_core::interrupt::check()?;
+    let mut stats = MetisStats::default();
     let n = subgraph.nvtxs as usize;
+    debug_assert_eq!(out.len(), n);
     if n == 0 {
-        return Ok(());
+        return Ok(stats);
     }
     if n == 1 {
-        iperm[vtx_map[0] as usize] = offset as i32;
-        return Ok(());
+        out[0] = vtx_map[0];
+        return Ok(stats);
     }
 
     // Connected-component split (sub-problem may be disconnected).
     let (cc_label, ncc) = connected_components(subgraph);
     if ncc > 1 {
-        let mut off = offset;
+        let mut rest: &mut [i32] = out;
         for c in 0..ncc {
             let (sub, map) = extract_by_label(subgraph, &cc_label, c as i32);
             let map_to_orig: Vec<i32> = map.iter().map(|&local| vtx_map[local as usize]).collect();
-            let count = sub.nvtxs as usize;
-            recurse(
+            let (mine, tail) = std::mem::take(&mut rest).split_at_mut(sub.nvtxs as usize);
+            rest = tail;
+            let seed_c = child_seed(seed, TAG_COMPONENT + c as u64);
+            let s = recurse(
                 &sub,
                 &map_to_orig,
-                off,
-                iperm,
+                mine,
                 opts,
-                rng,
-                stats,
+                seed_c,
                 depth,
                 collect.as_deref_mut(),
             )?;
-            off += count;
+            stats.merge(&s);
         }
-        return Ok(());
+        return Ok(stats);
     }
 
     // AMD leaf.
     if n <= opts.nd_to_amd_switch as usize {
-        amd_leaf(subgraph, vtx_map, offset, iperm, stats)?;
-        return Ok(());
+        amd_leaf(subgraph, vtx_map, out, &mut stats)?;
+        return Ok(stats);
     }
 
     // Multilevel node bisection.
@@ -136,7 +145,7 @@ fn recurse(
             c.subs.push((depth, subgraph.clone()));
         }
     }
-    let labels = multilevel_node_bisection(subgraph, opts, rng, stats);
+    let labels = node_bisection(subgraph, opts, seed, &mut stats, None);
     // Issue #246: an interrupted bisection returns early with labels that
     // may not match `subgraph`; never use them.
     feral_ordering_core::interrupt::check()?;
@@ -154,21 +163,21 @@ fn recurse(
 
     // Safety: if one side is empty (degenerate), fall back to AMD.
     if a_verts.is_empty() || b_verts.is_empty() {
-        amd_leaf(subgraph, vtx_map, offset, iperm, stats)?;
-        return Ok(());
+        amd_leaf(subgraph, vtx_map, out, &mut stats)?;
+        return Ok(stats);
     }
 
     stats.n_separator_vertices += s_verts.len() as u32;
     let na = a_verts.len();
     let nb = b_verts.len();
 
-    // Number separator last: positions [offset + na + nb, offset + n).
-    for (i, &v) in s_verts.iter().enumerate() {
-        let orig = vtx_map[v as usize];
-        iperm[orig as usize] = (offset + na + nb + i) as i32;
+    // Side A first, then side B, separator last.
+    let (out_a, rest) = out.split_at_mut(na);
+    let (out_b, out_s) = rest.split_at_mut(nb);
+    for (slot, &v) in out_s.iter_mut().zip(&s_verts) {
+        *slot = vtx_map[v as usize];
     }
 
-    // Recurse on A-side then B-side.
     let (sub_a, map_a_local) = extract_by_list(subgraph, &a_verts);
     let map_a: Vec<i32> = map_a_local
         .iter()
@@ -180,55 +189,80 @@ fn recurse(
         .map(|&local| vtx_map[local as usize])
         .collect();
 
-    recurse(
+    let sa = recurse(
         &sub_a,
         &map_a,
-        offset,
-        iperm,
+        out_a,
         opts,
-        rng,
-        stats,
+        child_seed(seed, TAG_SIDE_A),
         depth + 1,
         collect.as_deref_mut(),
     )?;
-    recurse(
+    let sb = recurse(
         &sub_b,
         &map_b,
-        offset + na,
-        iperm,
+        out_b,
         opts,
-        rng,
-        stats,
+        child_seed(seed, TAG_SIDE_B),
         depth + 1,
         collect,
     )?;
-    Ok(())
+    stats.merge(&sa);
+    stats.merge(&sb);
+    Ok(stats)
 }
 
-/// Multilevel node bisection: coarsen → initial bisection with niparts
-/// trials → uncoarsen with FM → convert edge bisection to node
-/// separator → refine separator. Returns labels in {PART_A, PART_B,
-/// PART_SEP}.
-pub(crate) fn multilevel_node_bisection(
+/// `opts.nseps` independent multilevel node bisections (run `k` seeded with
+/// `child_seed(seed, 0x100 + k)`), keeping the smallest separator weight and
+/// breaking ties toward the lower run index. With a trace, the chosen run's
+/// trace is returned.
+pub(crate) fn node_bisection(
     graph: &Graph,
     opts: &MetisOptions,
-    rng: &mut SplitMix,
+    seed: u64,
     stats: &mut MetisStats,
+    trace: Option<&mut BisectionTrace>,
 ) -> Vec<u8> {
-    bisect(graph, opts, rng, stats, None)
+    let runs = opts.nseps.max(1) as u64;
+    let mut best: Option<(i64, Vec<u8>, BisectionTrace)> = None;
+    for k in 0..runs {
+        let mut t = BisectionTrace::default();
+        let labels = bisect(
+            graph,
+            opts,
+            child_seed(seed, TAG_NSEPS + k),
+            stats,
+            trace.is_some().then_some(&mut t),
+        );
+        if feral_ordering_core::interrupt::poll() {
+            return labels;
+        }
+        let w = separator_weight(graph, &labels);
+        if best.as_ref().is_none_or(|(bw, _, _)| w < *bw) {
+            best = Some((w, labels, t));
+        }
+    }
+    let (_, labels, t) = best.expect("at least one run");
+    if let Some(out) = trace {
+        *out = t;
+    }
+    labels
 }
 
-/// [`multilevel_node_bisection`] with an optional stage trace. The trace
-/// only records sizes, it never changes a decision.
+/// One multilevel node bisection: coarsen, `niparts` initial bisections
+/// at the coarsest level (trial `t` seeded with `child_seed(seed, 0x200 + t)`),
+/// then uncoarsen with FM and build the node separator. Returns labels in
+/// {PART_A, PART_B, PART_SEP}. The optional trace only records sizes, it
+/// never changes a decision.
 pub(crate) fn bisect(
     graph: &Graph,
     opts: &MetisOptions,
-    rng: &mut SplitMix,
+    seed: u64,
     stats: &mut MetisStats,
     mut trace: Option<&mut BisectionTrace>,
 ) -> Vec<u8> {
     let mut counters = CoarsenCounters::default();
-    let levels = coarsen(graph, opts, rng, &mut counters);
+    let levels = coarsen(graph, opts, &mut SplitMix::new(seed), &mut counters);
     stats.n_two_hop_fallbacks += counters.n_two_hop_fallbacks;
     stats.n_levels += levels.len() as u32;
 
@@ -252,10 +286,11 @@ pub(crate) fn bisect(
         if feral_ordering_core::interrupt::poll() {
             return best_labels;
         }
+        let mut rng = SplitMix::new(child_seed(seed, TAG_TRIAL + trial as u64));
         let mut trial_labels = if trial % 2 == 0 {
-            initial_bisect_ggp(coarsest, rng, target)
+            initial_bisect_ggp(coarsest, &mut rng, target)
         } else {
-            initial_bisect_bfs(coarsest, rng, target)
+            initial_bisect_bfs(coarsest, &mut rng, target)
         };
         let cut = refine_bisection(
             coarsest,
@@ -365,8 +400,7 @@ pub(crate) fn bisect(
 fn amd_leaf(
     subgraph: &Graph,
     vtx_map: &[i32],
-    offset: usize,
-    iperm: &mut [i32],
+    out: &mut [i32],
     stats: &mut MetisStats,
 ) -> Result<(), OrderingError> {
     stats.n_amd_leaf_calls += 1;
@@ -378,9 +412,8 @@ fn amd_leaf(
     let pattern = CscPattern::new(n, &col_ptr, &row_idx).ok_or(OrderingError::MalformedInput)?;
     let perm_local = feral_amd::amd_order(&pattern)?;
     debug_assert_eq!(perm_local.len(), n);
-    for (new_pos, &local_id) in perm_local.iter().enumerate() {
-        let orig = vtx_map[local_id as usize];
-        iperm[orig as usize] = (offset + new_pos) as i32;
+    for (slot, &local_id) in out.iter_mut().zip(&perm_local) {
+        *slot = vtx_map[local_id as usize];
     }
     Ok(())
 }
@@ -415,29 +448,27 @@ fn graph_to_csc_pattern(graph: &Graph) -> (Vec<i32>, Vec<i32>) {
     (col_ptr, row_idx)
 }
 
-/// Invert the new→old position map `iperm` (where `iperm[old] = new_pos`)
-/// into the old→new permutation `perm` (where `perm[new_pos] = old`).
+/// Check that the assembled new-to-old `perm` is a bijection.
 ///
-/// Rejects an out-of-range or duplicated target position rather than
-/// silently emitting a non-bijection — parity with the scotch/kahip
-/// `invert_iperm` helpers (O20).
-fn invert_iperm(iperm: &[i32], n: usize) -> Result<Vec<i32>, OrderingError> {
-    let mut perm: Vec<i32> = vec![-1; n];
-    for (old, &new_pos) in iperm.iter().enumerate() {
-        if new_pos < 0 || (new_pos as usize) >= n {
+/// Rejects an out-of-range or duplicated entry rather than silently
+/// returning a non-bijection, as the old `invert_iperm` did (parity with
+/// the scotch/kahip duplicate-position check, O20).
+fn check_permutation(perm: &[i32]) -> Result<(), OrderingError> {
+    let n = perm.len();
+    let mut seen = vec![false; n];
+    for &v in perm {
+        if v < 0 || (v as usize) >= n {
             return Err(OrderingError::Internal(
                 "metis nd produced invalid permutation",
             ));
         }
-        let np = new_pos as usize;
-        if perm[np] >= 0 {
+        if std::mem::replace(&mut seen[v as usize], true) {
             return Err(OrderingError::Internal(
                 "metis nd produced duplicate position",
             ));
         }
-        perm[np] = old as i32;
     }
-    Ok(perm)
+    Ok(())
 }
 
 /// Connected-component labeling via BFS. Returns `(cc_label, ncc)`
@@ -587,20 +618,17 @@ mod tests {
     }
 
     #[test]
-    fn invert_iperm_rejects_duplicate_positions() {
-        // A valid new→old inversion of a bijection.
-        // iperm[old] = new_pos: old0→2, old1→0, old2→1 ⇒ perm = [1, 2, 0].
-        assert_eq!(invert_iperm(&[2, 0, 1], 3).unwrap(), vec![1, 2, 0]);
-        // Two olds claiming the same position must be rejected, not
-        // silently overwritten into a non-bijection (parity with the
-        // scotch/kahip duplicate-position check; O20).
+    fn check_permutation_rejects_non_bijections() {
+        assert!(check_permutation(&[1, 2, 0]).is_ok());
+        // A repeated entry must be rejected (parity with the scotch/kahip
+        // duplicate-position check; O20).
         assert!(matches!(
-            invert_iperm(&[0, 0, 2], 3),
+            check_permutation(&[0, 0, 2]),
             Err(OrderingError::Internal(_))
         ));
-        // Out-of-range target position is rejected.
+        // Out of range is rejected.
         assert!(matches!(
-            invert_iperm(&[3, 0, 1], 3),
+            check_permutation(&[3, 0, 1]),
             Err(OrderingError::Internal(_))
         ));
     }
@@ -737,5 +765,68 @@ mod tests {
         let a = nd_order(&pat, &opts, &mut sa).unwrap();
         let b = nd_order(&pat, &opts, &mut sb).unwrap();
         assert_eq!(a, b);
+    }
+
+    fn pattern_of(n: usize, t: &[(usize, usize)]) -> (Vec<i32>, Vec<i32>) {
+        csc_from_triples(n, t)
+    }
+
+    #[test]
+    fn nseps_default_is_one() {
+        assert_eq!(MetisOptions::default().nseps, 1);
+    }
+
+    #[test]
+    fn nseps_three_top_separator_not_larger() {
+        let (cp, ri) = pattern_of(3600, &grid_triples(60, 60));
+        let pat = CscPattern::new(3600, &cp, &ri).unwrap();
+        let g = Graph::from_csc_pattern(&pat).unwrap();
+        for seed in 1..=5u64 {
+            let one = MetisOptions {
+                seed,
+                nseps: 1,
+                ..MetisOptions::default()
+            };
+            let three = MetisOptions {
+                seed,
+                nseps: 3,
+                ..MetisOptions::default()
+            };
+            let s1 = crate::trace::traced_bisection(&g, &one, seed).1.final_sep;
+            let s3 = crate::trace::traced_bisection(&g, &three, seed).1.final_sep;
+            assert!(
+                s3 <= s1,
+                "seed {seed}: nseps=3 separator {s3} > nseps=1 separator {s1}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_seed_distinct() {
+        for s in 0..1000u64 {
+            assert_ne!(child_seed(s, 1), child_seed(s, 2));
+        }
+    }
+
+    #[test]
+    fn positional_output_is_permutation() {
+        let opts = MetisOptions::default();
+        let check = |n: usize, t: &[(usize, usize)]| {
+            let (cp, ri) = pattern_of(n, t);
+            let pat = CscPattern::new(n, &cp, &ri).unwrap();
+            let mut stats = MetisStats::default();
+            let perm = nd_order(&pat, &opts, &mut stats).unwrap();
+            assert_eq!(perm.len(), n);
+            assert_permutation(&perm);
+        };
+        check(0, &[]);
+        check(1, &[]);
+        check(150, &grid_triples(10, 15));
+        check(3600, &grid_triples(60, 60));
+        let complete: Vec<(usize, usize)> =
+            (0..300).flat_map(|i| (0..i).map(move |j| (i, j))).collect();
+        check(300, &complete);
+        // 40x40 grid plus 50 isolated vertices.
+        check(1650, &grid_triples(40, 40));
     }
 }

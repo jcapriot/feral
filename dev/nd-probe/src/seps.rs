@@ -3,7 +3,6 @@
 use crate::matrix::Pattern;
 use crate::parity::median;
 use feral_metis::internals::graph::Graph;
-use feral_metis::internals::rng::SplitMix;
 use feral_metis::internals::trace::{nd_subproblems, traced_bisection};
 
 /// METIS-style `(xadj, adjncy)` for a feral graph.
@@ -70,7 +69,7 @@ pub fn run(p: &Pattern, depth: usize, seeds: &[u64]) -> anyhow::Result<()> {
         let mut m_sep = Vec::new();
         let mut m_bal = Vec::new();
         for &seed in seeds {
-            let (_, t) = traced_bisection(g, &opts, &mut SplitMix::new(seed));
+            let (_, t) = traced_bisection(g, &opts, seed);
             f_sep.push(t.final_sep as f64);
             f_lv.push(t.levels as f64);
             f_cn.push(t.coarsest_n as f64);
