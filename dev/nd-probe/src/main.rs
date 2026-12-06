@@ -49,6 +49,15 @@ enum Cmd {
     },
 }
 
+/// Fork options for `macs`: defaults with the given seed and nseps.
+fn feral_opts(seed: u64, nseps: u32) -> feral_metis::MetisOptions {
+    feral_metis::MetisOptions {
+        seed,
+        nseps,
+        ..Default::default()
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
         Cmd::Macs {
@@ -62,11 +71,7 @@ fn main() -> anyhow::Result<()> {
             let perm = if order == "metis" {
                 order::metis(&p, seed as i32, nseps as i32)?
             } else {
-                let opts = feral_metis::MetisOptions {
-                    seed,
-                    ..Default::default()
-                };
-                order::feral(&p, &opts)?
+                order::feral(&p, &feral_opts(seed, nseps))?
             };
             let order_s = t0.elapsed().as_secs_f64();
             let (l_entries, l_macs) = macs::l_macs(&p, &perm)?;
@@ -105,4 +110,13 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn macs_passes_nseps_to_feral() {
+        let o = super::feral_opts(4, 3);
+        assert_eq!((o.seed, o.nseps), (4, 3));
+    }
 }
