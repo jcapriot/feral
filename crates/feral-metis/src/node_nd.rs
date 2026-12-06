@@ -23,7 +23,9 @@ use crate::rng::SplitMix;
 use crate::separator::construct_separator;
 use crate::trace::{BisectionTrace, Collector};
 use crate::{MetisOptions, MetisStats};
+use feral_ordering_core::interrupt::{self, Interrupt};
 use feral_ordering_core::{CscPattern, OrderingError};
+use rayon::prelude::*;
 
 /// Entry point. Produces a permutation `perm` where `perm[i]` is the
 /// old vertex id placed at new position `i` (new-to-old).
@@ -52,6 +54,18 @@ const TAG_SIDE_B: u64 = 2;
 const TAG_NSEPS: u64 = 0x100;
 pub(crate) const TAG_TRIAL: u64 = 0x200;
 const TAG_COMPONENT: u64 = 0x1000;
+
+/// Subproblems with at least this many vertices fan out on rayon; smaller
+/// ones recurse serially, where task overhead would dominate.
+const PAR_CUTOFF: usize = 4096;
+
+/// The caller's interrupt, to re-install on rayon workers (the interrupt is
+/// thread-local, see `feral_ordering_core::interrupt`). With no interrupt
+/// active this is one that never triggers, so a worker never sees another
+/// call's interrupt left over from work it stole.
+fn forwarded_interrupt() -> Interrupt {
+    interrupt::current().unwrap_or_default()
+}
 
 impl MetisStats {
     fn merge(&mut self, o: &MetisStats) {
@@ -112,23 +126,36 @@ fn recurse(
     // Connected-component split (sub-problem may be disconnected).
     let (cc_label, ncc) = connected_components(subgraph);
     if ncc > 1 {
+        let mut parts = Vec::with_capacity(ncc);
         let mut rest: &mut [i32] = out;
         for c in 0..ncc {
             let (sub, map) = extract_by_label(subgraph, &cc_label, c as i32);
             let map_to_orig: Vec<i32> = map.iter().map(|&local| vtx_map[local as usize]).collect();
             let (mine, tail) = std::mem::take(&mut rest).split_at_mut(sub.nvtxs as usize);
             rest = tail;
-            let seed_c = child_seed(seed, TAG_COMPONENT + c as u64);
-            let s = recurse(
-                &sub,
-                &map_to_orig,
+            parts.push((
+                sub,
+                map_to_orig,
                 mine,
-                opts,
-                seed_c,
-                depth,
-                collect.as_deref_mut(),
-            )?;
-            stats.merge(&s);
+                child_seed(seed, TAG_COMPONENT + c as u64),
+            ));
+        }
+        if collect.is_none() && n >= PAR_CUTOFF {
+            let intr = forwarded_interrupt();
+            let all: Vec<MetisStats> = parts
+                .into_par_iter()
+                .map(|(sub, map, mine, s)| {
+                    interrupt::scope(&intr, || recurse(&sub, &map, mine, opts, s, depth, None))
+                })
+                .collect::<Result<_, _>>()?;
+            for s in &all {
+                stats.merge(s);
+            }
+        } else {
+            for (sub, map, mine, s) in parts {
+                let sc = recurse(&sub, &map, mine, opts, s, depth, collect.as_deref_mut())?;
+                stats.merge(&sc);
+            }
         }
         return Ok(stats);
     }
@@ -189,24 +216,36 @@ fn recurse(
         .map(|&local| vtx_map[local as usize])
         .collect();
 
-    let sa = recurse(
-        &sub_a,
-        &map_a,
-        out_a,
-        opts,
-        child_seed(seed, TAG_SIDE_A),
-        depth + 1,
-        collect.as_deref_mut(),
-    )?;
-    let sb = recurse(
-        &sub_b,
-        &map_b,
-        out_b,
-        opts,
-        child_seed(seed, TAG_SIDE_B),
-        depth + 1,
-        collect,
-    )?;
+    let seed_a = child_seed(seed, TAG_SIDE_A);
+    let seed_b = child_seed(seed, TAG_SIDE_B);
+    let (sa, sb) = if collect.is_none() && n >= PAR_CUTOFF {
+        let intr = forwarded_interrupt();
+        let (ra, rb) = rayon::join(
+            || {
+                interrupt::scope(&intr, || {
+                    recurse(&sub_a, &map_a, out_a, opts, seed_a, depth + 1, None)
+                })
+            },
+            || {
+                interrupt::scope(&intr, || {
+                    recurse(&sub_b, &map_b, out_b, opts, seed_b, depth + 1, None)
+                })
+            },
+        );
+        (ra?, rb?)
+    } else {
+        let sa = recurse(
+            &sub_a,
+            &map_a,
+            out_a,
+            opts,
+            seed_a,
+            depth + 1,
+            collect.as_deref_mut(),
+        )?;
+        let sb = recurse(&sub_b, &map_b, out_b, opts, seed_b, depth + 1, collect)?;
+        (sa, sb)
+    };
     stats.merge(&sa);
     stats.merge(&sb);
     Ok(stats)
@@ -224,16 +263,32 @@ pub(crate) fn node_bisection(
     trace: Option<&mut BisectionTrace>,
 ) -> Vec<u8> {
     let runs = opts.nseps.max(1) as u64;
-    let mut best: Option<(i64, Vec<u8>, BisectionTrace)> = None;
-    for k in 0..runs {
+    let want_trace = trace.is_some();
+    let run = |k: u64| {
+        let mut st = MetisStats::default();
         let mut t = BisectionTrace::default();
         let labels = bisect(
             graph,
             opts,
             child_seed(seed, TAG_NSEPS + k),
-            stats,
-            trace.is_some().then_some(&mut t),
+            &mut st,
+            want_trace.then_some(&mut t),
         );
+        (labels, t, st)
+    };
+    let results: Vec<(Vec<u8>, BisectionTrace, MetisStats)> =
+        if runs > 1 && graph.nvtxs as usize >= PAR_CUTOFF {
+            let intr = forwarded_interrupt();
+            (0..runs)
+                .into_par_iter()
+                .map(|k| interrupt::scope(&intr, || run(k)))
+                .collect()
+        } else {
+            (0..runs).map(run).collect()
+        };
+    let mut best: Option<(i64, Vec<u8>, BisectionTrace)> = None;
+    for (labels, t, st) in results {
+        stats.merge(&st);
         if feral_ordering_core::interrupt::poll() {
             return labels;
         }

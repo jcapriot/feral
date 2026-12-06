@@ -18,5 +18,6 @@ name = "feral_metis"
 [dependencies]
 feral-ordering-core = { path = "../feral-ordering-core", version = "0.3" }
 feral-amd = { path = "../feral-amd", version = "0.3" }
+rayon = "1.10"
 
 [dev-dependencies]

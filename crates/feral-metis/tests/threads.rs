@@ -1,0 +1,201 @@
+//! Nested dissection runs on rayon. These tests pin the contract that the
+//! permutation depends only on the graph, the options and the seed, never
+//! on the thread count or scheduling (rayon-nd design, goal 2).
+
+use feral_metis::{
+    metis_order, metis_order_full, metis_order_interruptible, CscPattern, Interrupt, MetisOptions,
+    OrderingError,
+};
+use rayon::prelude::*;
+use std::time::Instant;
+
+/// Full symmetric, off-diagonal pattern from undirected edges.
+fn from_edges(n: usize, edges: &[(usize, usize)]) -> (usize, Vec<i32>, Vec<i32>) {
+    let mut cols: Vec<Vec<i32>> = vec![Vec::new(); n];
+    for &(i, j) in edges {
+        if i != j {
+            cols[i].push(j as i32);
+            cols[j].push(i as i32);
+        }
+    }
+    let mut cp = vec![0i32];
+    let mut ri = Vec::new();
+    for c in &mut cols {
+        c.sort_unstable();
+        c.dedup();
+        ri.extend_from_slice(c);
+        cp.push(ri.len() as i32);
+    }
+    (n, cp, ri)
+}
+
+fn grid2(k: usize) -> (usize, Vec<i32>, Vec<i32>) {
+    let mut e = Vec::new();
+    for v in 0..k * k {
+        if v % k + 1 < k {
+            e.push((v, v + 1));
+        }
+        if v + k < k * k {
+            e.push((v, v + k));
+        }
+    }
+    from_edges(k * k, &e)
+}
+
+/// 7-point 3D grid. With `drop_every = Some(m)`, every m-th vertex loses
+/// all its edges, which leaves many components deep in the recursion.
+fn grid3(k: usize, drop_every: Option<usize>) -> (usize, Vec<i32>, Vec<i32>) {
+    let n = k * k * k;
+    let id = |x: usize, y: usize, z: usize| x + k * (y + k * z);
+    let keep = |v: usize| drop_every.is_none_or(|m| v % m != 0);
+    let mut e = Vec::new();
+    for v in 0..n {
+        let (x, y, z) = (v % k, (v / k) % k, v / (k * k));
+        for u in [
+            (x + 1 < k).then(|| id(x + 1, y, z)),
+            (y + 1 < k).then(|| id(x, y + 1, z)),
+            (z + 1 < k).then(|| id(x, y, z + 1)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if keep(v) && keep(u) {
+                e.push((v, u));
+            }
+        }
+    }
+    from_edges(n, &e)
+}
+
+fn pool(t: usize) -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(t)
+        .build()
+        .unwrap()
+}
+
+fn order_in(t: usize, g: &(usize, Vec<i32>, Vec<i32>), opts: &MetisOptions) -> Vec<i32> {
+    let pat = CscPattern::new(g.0, &g.1, &g.2).unwrap();
+    pool(t).install(|| metis_order_full(&pat, opts).unwrap().0)
+}
+
+fn fnv(p: &[i32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in p.iter().flat_map(|v| v.to_le_bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+fn assert_permutation(p: &[i32], n: usize) {
+    let mut seen = vec![false; n];
+    assert_eq!(p.len(), n);
+    for &v in p {
+        assert!(
+            !std::mem::replace(&mut seen[v as usize], true),
+            "duplicate {v}"
+        );
+    }
+}
+
+#[test]
+fn same_perm_any_thread_count() {
+    let graphs = [grid2(120), grid3(30, None), grid3(30, Some(7))];
+    for nseps in [1, 3] {
+        let opts = MetisOptions {
+            nseps,
+            ..Default::default()
+        };
+        for g in &graphs {
+            let base = order_in(1, g, &opts);
+            for t in [2, 8, 32] {
+                assert_eq!(
+                    order_in(t, g, &opts),
+                    base,
+                    "n = {}, nseps = {nseps}, {t} threads",
+                    g.0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn same_perm_as_serial_path() {
+    // Hashes of the serial ordering recorded at 865270b (before rayon).
+    let g = grid3(30, None);
+    let one = MetisOptions::default();
+    let three = MetisOptions {
+        nseps: 3,
+        ..Default::default()
+    };
+    assert_eq!(fnv(&order_in(8, &g, &one)), 0x30517273e4d2eb01);
+    assert_eq!(fnv(&order_in(8, &g, &three)), 0x76d4b37f01f75789);
+}
+
+#[test]
+fn nested_in_pool() {
+    let g = grid3(24, None);
+    let pat = CscPattern::new(g.0, &g.1, &g.2).unwrap();
+    let perms: Vec<Vec<i32>> = pool(8).install(|| {
+        (0..4)
+            .into_par_iter()
+            .map(|_| metis_order(&pat).unwrap())
+            .collect()
+    });
+    for p in &perms[1..] {
+        assert_eq!(p, &perms[0]);
+    }
+}
+
+#[test]
+fn interrupt_at_8_threads() {
+    let g = grid3(30, None);
+    let pat = CscPattern::new(g.0, &g.1, &g.2).unwrap();
+    let r = pool(8).install(|| {
+        metis_order_interruptible(
+            &pat,
+            &MetisOptions::default(),
+            &Interrupt::at(Instant::now()),
+        )
+    });
+    assert!(matches!(r, Err(OrderingError::Interrupted)), "got {r:?}");
+}
+
+#[test]
+fn interrupt_mid_run_at_8_threads() {
+    // A 60^3 grid takes far longer than 5 ms to order, so the deadline
+    // fires while rayon workers are inside the recursion.
+    let g = grid3(60, None);
+    let pat = CscPattern::new(g.0, &g.1, &g.2).unwrap();
+    let r = pool(8).install(|| {
+        let deadline = Interrupt::after(std::time::Duration::from_millis(5));
+        metis_order_interruptible(&pat, &MetisOptions::default(), &deadline)
+    });
+    assert!(matches!(r, Err(OrderingError::Interrupted)), "got {r:?}");
+}
+
+#[test]
+fn tiny_inputs_at_8_threads() {
+    let complete: Vec<(usize, usize)> =
+        (0..300).flat_map(|i| (0..i).map(move |j| (i, j))).collect();
+    let mut grid_plus_isolated = grid2(40);
+    for _ in 0..50 {
+        grid_plus_isolated.0 += 1;
+        grid_plus_isolated
+            .1
+            .push(*grid_plus_isolated.1.last().unwrap());
+    }
+    let cases = [
+        from_edges(0, &[]),
+        from_edges(1, &[]),
+        grid2(12),
+        from_edges(300, &complete),
+        grid_plus_isolated,
+    ];
+    for g in &cases {
+        let p = order_in(8, g, &MetisOptions::default());
+        assert_permutation(&p, g.0);
+    }
+}
