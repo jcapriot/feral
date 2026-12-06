@@ -349,6 +349,8 @@ pub fn refine_separator_fm(
 ///   heavier side only when that finds nothing.
 /// - `2`: as `1`, and among states with equal separator weight a pass keeps
 ///   the better balanced one.
+/// - `4`: two-sided FM ([`refine_separator_fm_two_sided`]), states ranked
+///   as in `2`.
 pub fn refine_separator_fm_with(
     graph: &Graph,
     labels: &mut [u8],
@@ -356,6 +358,9 @@ pub fn refine_separator_fm_with(
     max_passes: u32,
     mode: u32,
 ) -> i64 {
+    if mode == 4 {
+        return refine_separator_fm_two_sided(graph, labels, max_imbalance, max_passes);
+    }
     let n = graph.nvtxs as usize;
     debug_assert_eq!(labels.len(), n);
     let total: i64 = graph.vwgt.iter().map(|&w| w as i64).sum();
@@ -533,6 +538,179 @@ pub fn refine_separator_fm_with(
             try_heavier = true;
         } else {
             try_heavier = false;
+        }
+    }
+    sep
+}
+
+/// Two-sided node-separator FM (Karypis & Kumar 1998, refinement of
+/// vertex separators): a separator vertex may move into either side.
+/// Each side has its own priority queue keyed by the gain of moving
+/// into it,
+///
+/// ```text
+///   gain(v -> s) = vwgt[v] - sum of vwgt[u] over neighbours u on the other side
+/// ```
+///
+/// and each step takes the better of the two queue tops among the moves
+/// that keep `pwgts[to] <= (1 + max_imbalance) * total / 2`, breaking
+/// gain ties toward the lighter side. A moved vertex is locked for the
+/// rest of the pass, but a vertex dragged into the separator can still
+/// move out of it, to either side. Like `sep_balance = 2`, a pass rolls
+/// back to its lightest separator, and among equal separators to the
+/// better balanced one. Passes stop when one finds nothing.
+pub fn refine_separator_fm_two_sided(
+    graph: &Graph,
+    labels: &mut [u8],
+    max_imbalance: f64,
+    max_passes: u32,
+) -> i64 {
+    let n = graph.nvtxs as usize;
+    debug_assert_eq!(labels.len(), n);
+    let total: i64 = graph.vwgt.iter().map(|&w| w as i64).sum();
+    let max_side = ((1.0 + max_imbalance) * total as f64 / 2.0).ceil() as i64;
+    let side = [PART_A, PART_B];
+
+    let mut pwgt = [
+        part_weight(graph, labels, PART_A),
+        part_weight(graph, labels, PART_B),
+    ];
+    let mut sep = separator_weight(graph, labels);
+    let score = |sep: i64, pw: [i64; 2]| (sep, (pw[0] - pw[1]).abs());
+
+    let mut edeg: Vec<[i64; 2]> = vec![[0, 0]; n];
+    let gain = |edeg: &[[i64; 2]], v: usize, to: usize| graph.vwgt[v] as i64 - edeg[v][1 - to];
+    // Undo log: (vertex, side index it moved into, vertices it dragged in).
+    let mut log: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let mut moved = vec![false; n];
+
+    for _pass in 0..max_passes {
+        if feral_ordering_core::interrupt::poll() {
+            break;
+        }
+        let mut heaps: [BinaryHeap<(i64, Reverse<usize>)>; 2] =
+            [BinaryHeap::new(), BinaryHeap::new()];
+        let mut n_sep = 0usize;
+        for v in 0..n {
+            moved[v] = false;
+            if labels[v] == PART_SEP {
+                n_sep += 1;
+                edeg[v] = side_degrees(graph, labels, v);
+                for (to, heap) in heaps.iter_mut().enumerate() {
+                    heap.push((gain(&edeg, v, to), Reverse(v)));
+                }
+            }
+        }
+        if n_sep == 0 {
+            break;
+        }
+        let limit = (3 * (n_sep + 1)).min(300);
+
+        log.clear();
+        let mut best_score = score(sep, pwgt);
+        let mut best_at = 0usize;
+        let mut pops = 0usize;
+
+        loop {
+            pops += 1;
+            if pops % HEAP_POLL_STRIDE == 0 && feral_ordering_core::interrupt::poll() {
+                break;
+            }
+            // Fresh, feasible top of each queue.
+            let mut top: [Option<(i64, usize)>; 2] = [None, None];
+            for to in 0..2 {
+                while let Some(&(key, Reverse(v))) = heaps[to].peek() {
+                    if labels[v] != PART_SEP || moved[v] || key != gain(&edeg, v, to) {
+                        heaps[to].pop();
+                        continue;
+                    }
+                    if pwgt[to] + graph.vwgt[v] as i64 <= max_side {
+                        top[to] = Some((key, v));
+                    }
+                    break;
+                }
+            }
+            let to = match (top[0], top[1]) {
+                (None, None) => break,
+                (Some(_), None) => 0,
+                (None, Some(_)) => 1,
+                (Some((ga, _)), Some((gb, _))) => {
+                    if ga != gb {
+                        usize::from(gb > ga)
+                    } else {
+                        usize::from(pwgt[1] < pwgt[0])
+                    }
+                }
+            };
+            let v = top[to].map(|t| t.1).unwrap_or(0);
+            heaps[to].pop();
+            let other = 1 - to;
+
+            moved[v] = true;
+            labels[v] = side[to];
+            pwgt[to] += graph.vwgt[v] as i64;
+            sep -= graph.vwgt[v] as i64;
+            let mut dragged: Vec<usize> = Vec::new();
+            for k in graph.xadj[v] as usize..graph.xadj[v + 1] as usize {
+                let u = graph.adjncy[k] as usize;
+                if labels[u] == side[other] {
+                    labels[u] = PART_SEP;
+                    pwgt[other] -= graph.vwgt[u] as i64;
+                    sep += graph.vwgt[u] as i64;
+                    dragged.push(u);
+                } else if labels[u] == PART_SEP {
+                    // v now sits on side `to`, so u's pull toward `other` drops.
+                    edeg[u][to] += graph.vwgt[v] as i64;
+                    if !moved[u] {
+                        heaps[other].push((gain(&edeg, u, other), Reverse(u)));
+                    }
+                }
+            }
+            for &u in &dragged {
+                for k in graph.xadj[u] as usize..graph.xadj[u + 1] as usize {
+                    let w = graph.adjncy[k] as usize;
+                    if labels[w] == PART_SEP {
+                        // u left side `other`, so w's pull toward `to` grows.
+                        // Dragged vertices are recomputed below.
+                        edeg[w][other] -= graph.vwgt[u] as i64;
+                        if !moved[w] {
+                            heaps[to].push((gain(&edeg, w, to), Reverse(w)));
+                        }
+                    }
+                }
+            }
+            for &u in &dragged {
+                edeg[u] = side_degrees(graph, labels, u);
+                for (t, heap) in heaps.iter_mut().enumerate() {
+                    heap.push((gain(&edeg, u, t), Reverse(u)));
+                }
+            }
+            log.push((v, to, dragged));
+
+            let now = score(sep, pwgt);
+            if now < best_score {
+                best_score = now;
+                best_at = log.len();
+            } else if log.len() - best_at > limit {
+                break;
+            }
+        }
+
+        while log.len() > best_at {
+            let (v, to, dragged) = log.pop().unwrap_or_default();
+            let other = 1 - to;
+            labels[v] = PART_SEP;
+            pwgt[to] -= graph.vwgt[v] as i64;
+            sep += graph.vwgt[v] as i64;
+            for u in dragged {
+                labels[u] = side[other];
+                pwgt[other] += graph.vwgt[u] as i64;
+                sep -= graph.vwgt[u] as i64;
+            }
+        }
+        debug_assert_eq!(sep, separator_weight(graph, labels));
+        if best_at == 0 {
+            break;
         }
     }
     sep
@@ -1238,6 +1416,101 @@ mod tests {
         let wa = refine_separator_fm(&g, &mut a, 0.2, 10);
         let wb = refine_separator_fm(&g, &mut b, 0.2, 10);
         assert_eq!(wa, wb);
+        assert_eq!(a, b);
+    }
+
+    fn two_sided(g: &Graph, labels: &mut [u8], imb: f64, passes: u32) -> i64 {
+        refine_separator_fm_with(g, labels, imb, passes, 4)
+    }
+
+    /// One pass at zero imbalance on P_21 with a fat 8..=12 separator.
+    /// One-sided FM can only shrink one end before the balance bound
+    /// stops it (separator 2). Two-sided FM shrinks both ends to 1.
+    #[test]
+    fn two_sided_shrinks_both_ends_in_one_pass() {
+        let g = path_graph(21);
+        let start: Vec<u8> = (0..21)
+            .map(|v| match v {
+                0..=7 => PART_A,
+                8..=12 => PART_SEP,
+                _ => PART_B,
+            })
+            .collect();
+        let mut one = start.clone();
+        let one_w = refine_separator_fm_with(&g, &mut one, 0.0, 1, 2);
+        let mut two = start;
+        let two_w = two_sided(&g, &mut two, 0.0, 1);
+        assert!(valid_sep(&g, &two));
+        assert_eq!(two_w, separator_weight(&g, &two), "bookkeeping drift");
+        assert_eq!(one_w, 2, "one-sided baseline changed");
+        assert_eq!(two_w, 1, "two-sided should reach 1, got {two_w}: {two:?}");
+    }
+
+    #[test]
+    fn two_sided_matches_the_one_sided_fixtures() {
+        let g = path_graph(21);
+        let mut labels: Vec<u8> = (0..21)
+            .map(|v| match v {
+                0..=7 => PART_A,
+                8..=12 => PART_SEP,
+                _ => PART_B,
+            })
+            .collect();
+        assert_eq!(two_sided(&g, &mut labels, 0.2, 10), 1);
+        let g = barbell(8);
+        let mut labels = vec![PART_B; 16];
+        for l in labels.iter_mut().take(8) {
+            *l = PART_SEP;
+        }
+        assert_eq!(two_sided(&g, &mut labels, 0.4, 10), 1);
+        assert!(valid_sep(&g, &labels));
+    }
+
+    #[test]
+    fn two_sided_never_worsens_and_respects_balance() {
+        let g = grid(12, 12);
+        let total: i64 = g.vwgt.iter().map(|&w| w as i64).sum();
+        let mut rng = SplitMix::new(7);
+        for trial in 0..8u32 {
+            for &imb in &[0.0f64, 0.03, 0.2] {
+                let mut labels = initial_bisect_ggp(&g, &mut rng, 72);
+                construct(&g, &mut labels);
+                let before = separator_weight(&g, &labels);
+                let max_side = ((1.0 + imb) * total as f64 / 2.0).ceil() as i64;
+                let start_ok = part_weight(&g, &labels, PART_A)
+                    .max(part_weight(&g, &labels, PART_B))
+                    <= max_side;
+                let after = two_sided(&g, &mut labels, imb, 10);
+                assert!(valid_sep(&g, &labels), "trial {trial} imb {imb}");
+                assert_eq!(after, separator_weight(&g, &labels), "bookkeeping drift");
+                assert!(
+                    after <= before,
+                    "trial {trial} imb {imb}: {before} -> {after}"
+                );
+                if start_ok {
+                    let a = part_weight(&g, &labels, PART_A);
+                    let b = part_weight(&g, &labels, PART_B);
+                    assert!(
+                        a <= max_side && b <= max_side,
+                        "trial {trial} imb {imb}: a={a} b={b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_sided_is_deterministic() {
+        let g = grid(11, 11);
+        let mut rng = SplitMix::new(3);
+        let mut labels = initial_bisect_ggp(&g, &mut rng, 60);
+        construct(&g, &mut labels);
+        let mut a = labels.clone();
+        let mut b = labels;
+        assert_eq!(
+            two_sided(&g, &mut a, 0.2, 10),
+            two_sided(&g, &mut b, 0.2, 10)
+        );
         assert_eq!(a, b);
     }
 }
