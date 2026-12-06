@@ -89,3 +89,21 @@ Separators at depths 1-3 are within 2-4% of METIS's in size, but their columns o
 Nothing here calls for a fundamentally different algorithm. The gap is in balance and in separator placement, not in coarsening or cut size. blockqp1 is a case where feral is much better (0.35x) and should stay that way.
 
 Logs on bigbox: `~/bench/feral-diag/{parity_base,parity_imb0.10,parity_imb0.05,parity_imb0.02,seps_dc_100,seps_fdem_70,seps_grid3d_60}.log`.
+
+## Phase 2 (rayon nested dissection), measured 2026-12-05
+
+feral-metis at fc0b3ee (per-subproblem seeds, positional output, `nseps`, rayon over halves, components and `nseps` runs). Ordering call only, minimum of 3 runs, pinned to P-cores, `RAYON_NUM_THREADS` set:
+
+| matrix | C METIS nseps 1 | feral nseps 1, 1 thread | feral nseps 1, 8 threads | C METIS nseps 3 | feral nseps 3, 1 thread | feral nseps 3, 8 threads |
+|---|---|---|---|---|---|---|
+| dc_100 | 4.71 s | 5.38 s | **1.28 s** | 10.99 s | 14.96 s | **2.81 s** |
+| fdem_70 | 6.29 s | 7.20 s | **1.89 s** | 14.59 s | 19.99 s | **3.73 s** |
+
+At 8 threads the fork orders 3.7x (dc_100) and 3.3x (fdem_70) faster than C METIS, so goal 3 holds. The speedup over feral's own serial run is 4.2x and 3.8x. The top bisections still run serially, which likely caps it (not measured separately). That only matters if more speed is wanted later. Every run gave the same permutation (the same multiply-add count) at 1 and 8 threads.
+
+Parity on the full set at 8 threads:
+
+- **nseps 1:** the same numbers as the serial run of Task 6, as expected. Geometric mean 1.090, FAIL.
+- **nseps 3, against METIS also at nseps 3:** geometric mean 1.055, FAIL. vibrobox improves (1.40 to 1.02), SiNa goes 1.27 to 1.19, and fdem_30/50 improve. dc_100 (1.24) and the grid (1.34) get relatively worse, because METIS gains more from its extra separators there than feral does.
+
+That fits finding 1: picking the smallest of several separators doesn't help when separator size isn't what's wrong. This is the baseline for phase 3, whose first candidate is still balance-aware refinement.
