@@ -5,6 +5,12 @@ use crate::matrix::Pattern;
 /// C METIS `METIS_NodeND` with default options plus `seed` and `nseps`.
 /// Returns new-to-old.
 pub fn metis(p: &Pattern, seed: i32, nseps: i32) -> anyhow::Result<Vec<i32>> {
+    metis_with(p, seed, nseps, true)
+}
+
+/// [`metis`] with graph compression (`METIS_OPTION_COMPRESS`, on by
+/// default) switched on or off.
+pub fn metis_with(p: &Pattern, seed: i32, nseps: i32, compress: bool) -> anyhow::Result<Vec<i32>> {
     use metis_sys as m;
     let mut nv = i32::try_from(p.n)?;
     let mut xadj = p.col_ptr.clone();
@@ -21,6 +27,7 @@ pub fn metis(p: &Pattern, seed: i32, nseps: i32) -> anyhow::Result<Vec<i32>> {
         opts[m::moptions_et_METIS_OPTION_NUMBERING as usize] = 0;
         opts[m::moptions_et_METIS_OPTION_SEED as usize] = seed;
         opts[m::moptions_et_METIS_OPTION_NSEPS as usize] = nseps.max(1);
+        opts[m::moptions_et_METIS_OPTION_COMPRESS as usize] = i32::from(compress);
         m::METIS_NodeND(
             &mut nv,
             xadj.as_mut_ptr(),

@@ -3,6 +3,7 @@ mod macs;
 mod matrix;
 mod order;
 mod parity;
+mod reduce;
 mod seps;
 
 use clap::{Parser, Subcommand};
@@ -31,6 +32,9 @@ enum Cmd {
         /// seed and nseps).
         #[arg(long = "fork-opt")]
         fork_opt: Vec<String>,
+        /// METIS graph compression (`--order metis` only).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        metis_compress: bool,
     },
     /// Goal 1 check: METIS vs the fork over several seeds on many matrices.
     Parity {
@@ -52,6 +56,9 @@ enum Cmd {
         #[arg(long, default_value = "1..=5")]
         seeds: String,
     },
+    /// How much compression and the Ost-Schulz-Strash reductions would
+    /// shrink each matrix's graph, one tab-separated line per matrix.
+    Reduce { matrices: Vec<PathBuf> },
     /// Per-subproblem separators against METIS, plus column-count histograms.
     Seps {
         matrix: PathBuf,
@@ -88,11 +95,12 @@ fn main() -> anyhow::Result<()> {
             seed,
             nseps,
             fork_opt,
+            metis_compress,
         } => {
             let p = matrix::load(&matrix)?;
             let t0 = Instant::now();
             let perm = if order == "metis" {
-                order::metis(&p, seed as i32, nseps as i32)?
+                order::metis_with(&p, seed as i32, nseps as i32, metis_compress)?
             } else {
                 order::feral(&p, &feral_opts(seed, nseps, &fork_opt)?)?
             };
@@ -130,6 +138,25 @@ fn main() -> anyhow::Result<()> {
                 depth,
                 &parity::parse_seeds(&seeds)?,
             )?;
+        }
+        Cmd::Reduce { matrices } => {
+            println!("matrix\tn\tclosed_twin_ratio\topen_twin_ratio\tdeg1_frac\tdeg2_frac");
+            for path in &matrices {
+                let c = reduce::count(&matrix::load(path)?);
+                let n = c.n.max(1) as f64;
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                println!(
+                    "{name}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}",
+                    c.n,
+                    c.closed_classes as f64 / n,
+                    c.open_classes as f64 / n,
+                    c.deg1_removed as f64 / n,
+                    c.deg2_after as f64 / n
+                );
+            }
         }
         Cmd::Seps {
             matrix,
