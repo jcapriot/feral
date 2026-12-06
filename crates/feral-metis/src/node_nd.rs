@@ -184,7 +184,7 @@ fn recurse(
     // Multilevel node bisection.
     if let Some(c) = collect.as_deref_mut() {
         if depth <= c.max_depth {
-            c.subs.push((depth, subgraph.clone()));
+            c.subs.push((depth, subgraph.clone(), vtx_map.to_vec()));
         }
     }
     let labels = node_bisection(subgraph, opts, seed, &mut stats, None)?;

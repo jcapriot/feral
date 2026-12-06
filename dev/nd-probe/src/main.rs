@@ -1,3 +1,4 @@
+mod halo;
 mod macs;
 mod matrix;
 mod order;
@@ -38,6 +39,14 @@ enum Cmd {
         /// MetisOptions overrides for the fork, as key=value.
         #[arg(long = "fork-opt")]
         fork_opt: Vec<String>,
+    },
+    /// Per-subproblem separator halos, feral against METIS.
+    Halo {
+        matrix: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+        #[arg(long, default_value = "1..=5")]
+        seeds: String,
     },
     /// Per-subproblem separators against METIS, plus column-count histograms.
     Seps {
@@ -96,6 +105,17 @@ fn main() -> anyhow::Result<()> {
             }
             let strict: Vec<&str> = strict.split(',').filter(|s| !s.is_empty()).collect();
             parity::run(&matrices, &parity::parse_seeds(&seeds)?, &strict, &base)?;
+        }
+        Cmd::Halo {
+            matrix,
+            depth,
+            seeds,
+        } => {
+            halo::run(
+                &matrix::load(&matrix)?,
+                depth,
+                &parity::parse_seeds(&seeds)?,
+            )?;
         }
         Cmd::Seps {
             matrix,
