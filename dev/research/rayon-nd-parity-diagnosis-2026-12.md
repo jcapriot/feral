@@ -107,3 +107,39 @@ Parity on the full set at 8 threads:
 - **nseps 3, against METIS also at nseps 3:** geometric mean 1.055, FAIL. vibrobox improves (1.40 to 1.02), SiNa goes 1.27 to 1.19, and fdem_30/50 improve. dc_100 (1.24) and the grid (1.34) get relatively worse, because METIS gains more from its extra separators there than feral does.
 
 That fits finding 1: picking the smallest of several separators doesn't help when separator size isn't what's wrong. This is the baseline for phase 3, whose first candidate is still balance-aware refinement.
+
+## Phase 3, step 1: balance-aware separator refinement (2026-12-05)
+
+Plan: `dev/plans/2026-12-05-rayon-nd-phase3-balance.md`. `MetisOptions::sep_balance` picks how `refine_separator_fm_with` weighs balance. Parity over the same 17 matrices (5 seeds, fork/METIS median multiply-add ratio, METIS at nseps 1 unless noted):
+
+| variant | dc_100 | fdem_70 | grid3d_60 | dc_40 | SiNa | vibrobox | cvxqp3 | geomean (non-strict) |
+|---|---|---|---|---|---|---|---|---|
+| 0: alternate sides, lightest separator (old default) | 1.205 | 1.075 | 1.229 | 1.361 | 1.269 | 1.396 | 1.414 | 1.090 |
+| 1: toward the lighter side | 1.113 | 1.009 | 1.155 | 1.226 | 1.235 | 1.246 | 1.325 | 1.034 |
+| **2: 1 + ties to the better balance (new default)** | **1.075** | **1.032** | **1.129** | **1.108** | 1.253 | 1.302 | **1.051** | **0.981** |
+| 2 with max_imbalance 0.10 | 1.091 | 1.009 | 1.142 | 1.201 | 1.205 | 2.189 | 1.177 | 1.032 |
+| 2 with max_imbalance 0.15 | 1.067 | 1.005 | 1.147 | 1.167 | 1.338 | 2.184 | 1.055 | 1.026 |
+| 2 with niparts 14 | 1.075 | 1.030 | 1.117 | 1.112 | 1.246 | 1.350 | 1.027 | 0.981 |
+| 2 with nseps 3 (METIS also nseps 3) | 1.101 | 1.008 | 1.177 | 1.131 | 1.042 | 0.933 | 1.033 | **0.956** |
+| 3: Ashcraft-Liu cost, alpha 1 | 1.122 | 1.044 | 1.214 | 1.318 | 4.73 | 131.5 | 342.8 | 3.078 |
+
+Verdicts:
+
+- **Mode 2:** FAIL. dc_100 and fdem_70 are outside METIS's seed spread, and SiNa and vibrobox are above the 1.10x cap.
+- **Mode 2 with nseps 3:** FAIL, but only dc_100 (1.10x) and the grid (1.18x) fail. Against METIS's default nseps 1, the fork's nseps 3 run is at 1.04x on dc_100 and 0.97x on fdem_70.
+
+Mode 2 is now the default. Mode 3 is rejected (see `dev/tried-and-rejected.md`): it trades huge separators for balance on some KKT matrices. Mode 1 stays available for experiments.
+
+What's left:
+
+- **The structured 3D meshes** (DC 7-point FV, the 7-point grid), at 1.07-1.13x. The separator halo (finding 4) is the next candidate for those.
+- **SiNa and vibrobox**, still at 1.25-1.30x at nseps 1, though both are at or below METIS with nseps 3.
+
+End to end in rivrs-sparse (`rust-ordering` feature, `Metis` ordering, 8 threads on bigbox, two runs), with mode 2 as the default:
+
+| | C METIS analyze / factor | fork analyze / factor | analyze + factor, C / fork |
+|---|---|---|---|
+| dc_100 | 5.0 / 14.8 s | 1.8 / 15.6-15.9 s | 19.8 / 17.4-17.7 s |
+| fdem_70 | 6.7 / 68.5 s | 2.5 / 68.1-68.8 s | 75.2 / 70.6-71.3 s |
+
+Backward errors are 0.7-1.7e-15 with no delayed pivots. The FDEM factor is now level with C METIS's. The DC factor is still about 6% slower, but the 3.2 s saved in analysis more than covers it.

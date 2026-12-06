@@ -123,15 +123,23 @@ fn same_perm_any_thread_count() {
 
 #[test]
 fn same_perm_as_serial_path() {
-    // Hashes of the serial ordering recorded at 865270b (before rayon).
+    // `sep_balance = 0` reproduces the serial ordering recorded at 865270b
+    // (before rayon). The default (`sep_balance = 2`) hashes were recorded
+    // from a 1-thread pool when it became the default.
     let g = grid3(30, None);
-    let one = MetisOptions::default();
-    let three = MetisOptions {
-        nseps: 3,
+    let old = |nseps| MetisOptions {
+        nseps,
+        sep_balance: 0,
         ..Default::default()
     };
-    assert_eq!(fnv(&order_in(8, &g, &one)), 0x30517273e4d2eb01);
-    assert_eq!(fnv(&order_in(8, &g, &three)), 0x76d4b37f01f75789);
+    assert_eq!(fnv(&order_in(8, &g, &old(1))), 0x30517273e4d2eb01);
+    assert_eq!(fnv(&order_in(8, &g, &old(3))), 0x76d4b37f01f75789);
+    let new = |nseps| MetisOptions {
+        nseps,
+        ..Default::default()
+    };
+    assert_eq!(fnv(&order_in(8, &g, &new(1))), 0xd5b8c942927991c5);
+    assert_eq!(fnv(&order_in(8, &g, &new(3))), 0x8cd87b0af0e52c01);
 }
 
 #[test]

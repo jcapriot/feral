@@ -336,7 +336,7 @@ pub fn refine_separator_fm(
     max_imbalance: f64,
     max_passes: u32,
 ) -> i64 {
-    refine_separator_fm_with(graph, labels, max_imbalance, max_passes, 0, 1.0)
+    refine_separator_fm_with(graph, labels, max_imbalance, max_passes, 0)
 }
 
 /// [`refine_separator_fm`] with a choice of how balance enters the
@@ -349,16 +349,12 @@ pub fn refine_separator_fm(
 ///   heavier side only when that finds nothing.
 /// - `2`: as `1`, and among states with equal separator weight a pass keeps
 ///   the better balanced one.
-/// - `3`: as `1`, and a pass keeps the state that minimizes
-///   `|S| * (1 + alpha * max(|A|, |B|) / min(|A|, |B|))` (Ashcraft & Liu
-///   1998, "Robust ordering of sparse matrices using multisection").
 pub fn refine_separator_fm_with(
     graph: &Graph,
     labels: &mut [u8],
     max_imbalance: f64,
     max_passes: u32,
     mode: u32,
-    alpha: f64,
 ) -> i64 {
     let n = graph.nvtxs as usize;
     debug_assert_eq!(labels.len(), n);
@@ -379,18 +375,13 @@ pub fn refine_separator_fm_with(
     let mut moves: Vec<usize> = Vec::new();
     let mut pulled: Vec<Vec<usize>> = Vec::new();
 
-    // Ranks a state; lower is better. Mode 0 and 1 rank by separator
-    // weight alone, mode 2 breaks ties by imbalance, mode 3 uses the
-    // Ashcraft-Liu cost.
-    let score = |sep: i64, pw: [i64; 2]| -> (f64, i64) {
-        let imb = (pw[0] - pw[1]).abs();
-        match mode {
-            2 => (sep as f64, imb),
-            3 => {
-                let (hi, lo) = (pw[0].max(pw[1]) as f64, pw[0].min(pw[1]).max(1) as f64);
-                (sep as f64 * (1.0 + alpha * hi / lo), 0)
-            }
-            _ => (sep as f64, 0),
+    // Ranks a state; lower is better. Modes 0 and 1 rank by separator
+    // weight alone, mode 2 breaks ties by imbalance.
+    let score = |sep: i64, pw: [i64; 2]| -> (i64, i64) {
+        if mode == 2 {
+            (sep, (pw[0] - pw[1]).abs())
+        } else {
+            (sep, 0)
         }
     };
     // Mode >= 1: after a pass toward the lighter side finds nothing, try

@@ -430,7 +430,6 @@ pub(crate) fn bisect(
             opts.max_imbalance,
             opts.fm_passes,
             opts.sep_balance,
-            opts.sep_balance_alpha,
         );
         if let Some(t) = trace.as_deref_mut() {
             t.sep_at_coarsest = separator_weight(coarsest, &labels) as usize;
@@ -459,7 +458,6 @@ pub(crate) fn bisect(
                 opts.max_imbalance,
                 opts.fm_passes,
                 opts.sep_balance,
-                opts.sep_balance_alpha,
             );
             stats.n_fm_passes += opts.fm_passes;
             if let Some(t) = trace.as_deref_mut() {
@@ -1058,7 +1056,7 @@ mod tests {
     fn sep_balance_variants_give_valid_separators() {
         let (cp, ri) = csc_from_triples(3600, &grid_triples(60, 60));
         let g = Graph::from_csc_pattern(&CscPattern::new(3600, &cp, &ri).unwrap()).unwrap();
-        for mode in 0..=3u32 {
+        for mode in 0..=2u32 {
             let opts = MetisOptions {
                 sep_balance: mode,
                 ..MetisOptions::default()
@@ -1094,7 +1092,7 @@ mod tests {
             (sep as f64, bal / 5.0)
         };
         let (s0, b0) = run(0);
-        for mode in 1..=3u32 {
+        for mode in 1..=2u32 {
             let (s, b) = run(mode);
             assert!(
                 b <= b0 + 1e-12,

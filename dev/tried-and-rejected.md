@@ -6463,3 +6463,13 @@ gate it on a golden pivot test, not on fill.
   authoring container (0.96–0.98×, identical allocation counts), but
   replaced by a rule that is main's for blocks under 64 KiB:
   `RECYCLE_SMALL = 8192` entries and in-place growth for small blocks.
+
+---
+
+## 2026-12-05 — Ashcraft-Liu balance cost in node-separator FM (rejected)
+
+**What.** In `refine_separator_fm`, keep the pass prefix that minimizes `|S| * (1 + alpha * max(|A|,|B|) / min(|A|,|B|))` (Ashcraft & Liu 1998) instead of the lightest separator, refining toward the lighter side. Tried alpha = 0.5, 1 and 2, and alpha = 1 with `max_imbalance = 0.05`.
+
+**Why it was tried.** The rayon-nd diagnosis found feral's separators as small as METIS's but split about 60/40 at the imbalance limit.
+
+**Why it was rejected.** It blows up on some KKT matrices. With the 17-matrix parity set (nd-probe, 5 seeds), alpha = 1 gives fork/METIS multiply-add ratios of 343x on cvxqp3, 132x on vibrobox, 123x on ncvxqp1 and 4.7x on SiNa. The cost rewards trading separator weight for balance, and on those graphs that buys huge separators. It barely helped the 3D meshes either (dc_100 1.12x, grid 1.21x). The simpler tie-break by balance (`sep_balance = 2`, now the default) got dc_100 to 1.07x and the geometric mean from 1.09 to 0.98. Numbers in `dev/research/rayon-nd-parity-diagnosis-2026-12.md`.
