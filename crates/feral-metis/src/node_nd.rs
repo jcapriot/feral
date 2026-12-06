@@ -16,7 +16,9 @@
 //! invert at the end.
 
 use crate::coarsen::{coarsen, CoarsenCounters};
-use crate::fm_refine::{refine_bisection, refine_separator, refine_separator_fm, separator_weight};
+use crate::fm_refine::{
+    refine_bisection, refine_separator, refine_separator_fm_with, separator_weight,
+};
 use crate::graph::Graph;
 use crate::initial_partition::{initial_bisect_bfs, initial_bisect_ggp, PART_A, PART_B};
 use crate::rng::SplitMix;
@@ -422,7 +424,14 @@ pub(crate) fn bisect(
         // down the hierarchy unchanged.
         construct_separator(coarsest, &mut labels);
         stats.n_fm_passes += opts.fm_passes;
-        refine_separator_fm(coarsest, &mut labels, opts.max_imbalance, opts.fm_passes);
+        refine_separator_fm_with(
+            coarsest,
+            &mut labels,
+            opts.max_imbalance,
+            opts.fm_passes,
+            opts.sep_balance,
+            opts.sep_balance_alpha,
+        );
         if let Some(t) = trace.as_deref_mut() {
             t.sep_at_coarsest = separator_weight(coarsest, &labels) as usize;
         }
@@ -444,7 +453,14 @@ pub(crate) fn bisect(
                 *p = labels[cg.cmap[v] as usize];
             }
             labels = proj;
-            refine_separator_fm(prev_graph, &mut labels, opts.max_imbalance, opts.fm_passes);
+            refine_separator_fm_with(
+                prev_graph,
+                &mut labels,
+                opts.max_imbalance,
+                opts.fm_passes,
+                opts.sep_balance,
+                opts.sep_balance_alpha,
+            );
             stats.n_fm_passes += opts.fm_passes;
             if let Some(t) = trace.as_deref_mut() {
                 t.sep_per_level
@@ -1032,5 +1048,59 @@ mod tests {
         let mut stats = MetisStats::default();
         let r = pick_best(&g, runs, &mut stats, None);
         assert!(matches!(r, Err(OrderingError::Interrupted)));
+    }
+
+    fn balance_of(t: &BisectionTrace) -> f64 {
+        t.part_a.max(t.part_b) as f64 / t.part_a.min(t.part_b).max(1) as f64
+    }
+
+    #[test]
+    fn sep_balance_variants_give_valid_separators() {
+        let (cp, ri) = csc_from_triples(3600, &grid_triples(60, 60));
+        let g = Graph::from_csc_pattern(&CscPattern::new(3600, &cp, &ri).unwrap()).unwrap();
+        for mode in 0..=3u32 {
+            let opts = MetisOptions {
+                sep_balance: mode,
+                ..MetisOptions::default()
+            };
+            let (labels, _) = crate::trace::traced_bisection(&g, &opts, 1).unwrap();
+            for v in 0..3600 {
+                for &u in &g.adjncy[g.xadj[v] as usize..g.xadj[v + 1] as usize] {
+                    let (a, b) = (labels[v], labels[u as usize]);
+                    assert!(
+                        !(a == PART_A && b == PART_B || a == PART_B && b == PART_A),
+                        "mode {mode}: edge {v}-{u} crosses the separator"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sep_balance_variants_balance_no_worse() {
+        let (cp, ri) = csc_from_triples(3600, &grid_triples(60, 60));
+        let g = Graph::from_csc_pattern(&CscPattern::new(3600, &cp, &ri).unwrap()).unwrap();
+        let run = |mode: u32| {
+            let (mut sep, mut bal) = (0usize, 0f64);
+            for seed in 1..=5u64 {
+                let opts = MetisOptions {
+                    sep_balance: mode,
+                    ..MetisOptions::default()
+                };
+                let (_, t) = crate::trace::traced_bisection(&g, &opts, seed).unwrap();
+                sep += t.final_sep;
+                bal += balance_of(&t);
+            }
+            (sep as f64, bal / 5.0)
+        };
+        let (s0, b0) = run(0);
+        for mode in 1..=3u32 {
+            let (s, b) = run(mode);
+            assert!(
+                b <= b0 + 1e-12,
+                "mode {mode}: balance {b:.3} worse than {b0:.3}"
+            );
+            assert!(s <= 1.10 * s0, "mode {mode}: separator {s} vs {s0}");
+        }
     }
 }

@@ -336,6 +336,30 @@ pub fn refine_separator_fm(
     max_imbalance: f64,
     max_passes: u32,
 ) -> i64 {
+    refine_separator_fm_with(graph, labels, max_imbalance, max_passes, 0, 1.0)
+}
+
+/// [`refine_separator_fm`] with a choice of how balance enters the
+/// refinement (`MetisOptions::sep_balance`):
+///
+/// - `0`: passes alternate direction (A, B, A, ...) and each keeps its
+///   lightest separator, whatever the balance.
+/// - `1`: each pass moves into the currently lighter side (one-sided FM in
+///   the direction that evens the split, Karypis & Kumar 1998), trying the
+///   heavier side only when that finds nothing.
+/// - `2`: as `1`, and among states with equal separator weight a pass keeps
+///   the better balanced one.
+/// - `3`: as `1`, and a pass keeps the state that minimizes
+///   `|S| * (1 + alpha * max(|A|, |B|) / min(|A|, |B|))` (Ashcraft & Liu
+///   1998, "Robust ordering of sparse matrices using multisection").
+pub fn refine_separator_fm_with(
+    graph: &Graph,
+    labels: &mut [u8],
+    max_imbalance: f64,
+    max_passes: u32,
+    mode: u32,
+    alpha: f64,
+) -> i64 {
     let n = graph.nvtxs as usize;
     debug_assert_eq!(labels.len(), n);
     let total: i64 = graph.vwgt.iter().map(|&w| w as i64).sum();
@@ -355,11 +379,42 @@ pub fn refine_separator_fm(
     let mut moves: Vec<usize> = Vec::new();
     let mut pulled: Vec<Vec<usize>> = Vec::new();
 
+    // Ranks a state; lower is better. Mode 0 and 1 rank by separator
+    // weight alone, mode 2 breaks ties by imbalance, mode 3 uses the
+    // Ashcraft-Liu cost.
+    let score = |sep: i64, pw: [i64; 2]| -> (f64, i64) {
+        let imb = (pw[0] - pw[1]).abs();
+        match mode {
+            2 => (sep as f64, imb),
+            3 => {
+                let (hi, lo) = (pw[0].max(pw[1]) as f64, pw[0].min(pw[1]).max(1) as f64);
+                (sep as f64 * (1.0 + alpha * hi / lo), 0)
+            }
+            _ => (sep as f64, 0),
+        }
+    };
+    // Mode >= 1: after a pass toward the lighter side finds nothing, try
+    // the heavier side once before stopping.
+    let mut try_heavier = false;
+
     for pass in 0..max_passes {
         if feral_ordering_core::interrupt::poll() {
             break;
         }
-        let to = if pass % 2 == 0 { PART_A } else { PART_B };
+        let to = if mode == 0 {
+            if pass % 2 == 0 {
+                PART_A
+            } else {
+                PART_B
+            }
+        } else {
+            let lighter_is_a = pwgt[0] <= pwgt[1];
+            if lighter_is_a != try_heavier {
+                PART_A
+            } else {
+                PART_B
+            }
+        };
         let other = if to == PART_A { PART_B } else { PART_A };
         let to_i = if to == PART_A { 0 } else { 1 };
         let other_i = 1 - to_i;
@@ -387,6 +442,7 @@ pub fn refine_separator_fm(
         moves.clear();
         pulled.clear();
         let mut best_sep = sep;
+        let mut best_score = score(sep, pwgt);
         let mut best_at = 0usize; // number of moves kept at the best state
         let mut moved = vec![false; n];
 
@@ -450,7 +506,9 @@ pub fn refine_separator_fm(
             moves.push(v);
             pulled.push(dragged);
 
-            if sep < best_sep {
+            let now = score(sep, pwgt);
+            if now < best_score {
+                best_score = now;
                 best_sep = sep;
                 best_at = moves.len();
             } else if moves.len() - best_at > limit {
@@ -472,9 +530,18 @@ pub fn refine_separator_fm(
             }
         }
         debug_assert_eq!(sep, best_sep);
-        if best_at == 0 && pass > 0 {
-            // Neither side found anything; further passes would repeat.
-            break;
+        if mode == 0 {
+            if best_at == 0 && pass > 0 {
+                // Neither side found anything; further passes would repeat.
+                break;
+            }
+        } else if best_at == 0 {
+            if try_heavier {
+                break;
+            }
+            try_heavier = true;
+        } else {
+            try_heavier = false;
         }
     }
     sep
