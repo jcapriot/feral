@@ -177,6 +177,12 @@ pub struct MetisOptions {
     /// set, `dev/research/rayon-nd-parity-diagnosis-2026-12.md`), because
     /// mode 0 spends the whole imbalance tolerance on one-vertex gains.
     pub sep_balance: u32,
+    /// Coarsening matching: `0` sorted heavy-edge matching with
+    /// lowest-id ties, `1` random matching (the METIS 5.1 manual lists
+    /// it as the `ndmetis` default, `-ctype=rm`), `2` sorted heavy-edge
+    /// matching with random ties. See `coarsen::coarsen_level_with`.
+    /// **Default: `0`.**
+    pub matching: u32,
 }
 
 impl Default for MetisOptions {
@@ -194,6 +200,7 @@ impl Default for MetisOptions {
             dense_quotient_threshold: None,
             nseps: 1,
             sep_balance: 2,
+            matching: 0,
         }
     }
 }
