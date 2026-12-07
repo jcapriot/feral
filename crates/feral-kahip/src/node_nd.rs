@@ -10,12 +10,17 @@
 //! Mirrors `feral-scotch::node_nd`, swapping SCOTCH's halo FM + direct
 //! vertex separator for KaHIP's flow refinement (K3) + boundary-
 //! bipartite separator (K4). The numbering convention is
-//! `perm[i] = old vertex id at new position i`.
+//! `perm[i] = old vertex id at new position i`. Each recursion node writes
+//! its own window of the output, and every subproblem draws its randomness
+//! from its own seed, so subproblems of at least 4096 vertices run on rayon
+//! and the result doesn't depend on the thread count.
 
 use feral_metis::internals::graph::Graph;
 use feral_metis::internals::initial_partition::{PART_A, PART_B};
 use feral_metis::internals::rng::SplitMix;
+use feral_ordering_core::interrupt::{self, Interrupt};
 use feral_ordering_core::{CscPattern, OrderingError};
+use rayon::prelude::*;
 
 use crate::cycle::{graph_to_undirected, multilevel_bisection, multilevel_node_separator};
 use crate::data_reduction::{expand_permutation, reduce_graph, ReduceOptions};
@@ -64,10 +69,14 @@ fn kahip_nd_inner(
     let graph = Graph::from_csc_pattern(pattern)?;
     let n = graph.nvtxs as usize;
 
-    let mut iperm: Vec<i32> = vec![-1; n];
-    let mut rng = SplitMix::new(opts.seed);
-    run_top(&graph, &mut iperm, opts, &mut rng, stats)?;
-    invert_iperm(&iperm, n)
+    let mut perm: Vec<i32> = vec![-1; n];
+    let (cc_label, ncc) = connected_components(&graph);
+    stats.n_components = ncc as u32;
+    let all: Vec<i32> = (0..graph.nvtxs).collect();
+    let sc = order_components(&graph, &all, &cc_label, ncc, &mut perm, opts, opts.seed)?;
+    merge(stats, &sc);
+    check_permutation(&perm)?;
+    Ok(perm)
 }
 
 fn amd_switch_for(mode: KahipMode) -> usize {
@@ -78,81 +87,143 @@ fn amd_switch_for(mode: KahipMode) -> usize {
     }
 }
 
-fn run_top(
-    graph: &Graph,
-    iperm: &mut [i32],
-    opts: &KahipOptions,
-    rng: &mut SplitMix,
-    stats: &mut KahipStats,
-) -> Result<(), OrderingError> {
-    let n = graph.nvtxs as usize;
-    let (cc_label, ncc) = connected_components(graph);
-    stats.n_components = ncc as u32;
-    let mut offset: usize = 0;
-    for c in 0..ncc {
-        let (sub, vtx_map) = extract_by_label(graph, &cc_label, c as i32);
-        let count = sub.nvtxs as usize;
-        if count > 0 {
-            recurse(&sub, &vtx_map, offset, iperm, opts, rng, stats)?;
-        }
-        offset += count;
-    }
-    debug_assert_eq!(offset, n);
-    Ok(())
+/// Seed for a child task, a pure function of the parent's seed and a tag
+/// (the same derivation as feral-metis). Every random choice in the
+/// recursion derives from `opts.seed` through this, so the ordering
+/// doesn't depend on the order in which subproblems run.
+fn child_seed(parent: u64, tag: u64) -> u64 {
+    SplitMix::new(parent ^ tag.wrapping_mul(0xD1B5_4A32_D192_ED03)).next_u64()
 }
 
+const TAG_SIDE_A: u64 = 1;
+const TAG_SIDE_B: u64 = 2;
+const TAG_BISECT: u64 = 0x100;
+const TAG_COMPONENT: u64 = 0x1000;
+
+/// Subproblems with at least this many vertices fan out on rayon; smaller
+/// ones recurse serially, where task overhead would dominate.
+const PAR_CUTOFF: usize = 4096;
+
+/// The caller's interrupt, to re-install on rayon workers (the interrupt is
+/// thread-local). With no interrupt active this is one that never
+/// triggers, so a worker never sees another call's leftover interrupt.
+fn forwarded_interrupt() -> Interrupt {
+    interrupt::current().unwrap_or_default()
+}
+
+/// Run a rayon fan-out with the calling thread's interrupt set to one that
+/// never triggers. While this thread waits in `join` or `par_iter`, rayon
+/// can have it run unrelated jobs it steals, and those must not inherit
+/// this call's deadline. Our own closures re-install the forwarded
+/// interrupt themselves.
+fn shielded<R>(f: impl FnOnce() -> R) -> R {
+    interrupt::scope(&Interrupt::none(), f)
+}
+
+/// Add the per-subproblem counters of `o` into `s`. The top-level fields
+/// (`reduced_n`, `n_components`) are set once by the caller.
+fn merge(s: &mut KahipStats, o: &KahipStats) {
+    s.cycles = s.cycles.saturating_add(o.cycles);
+    s.max_flow_vertices = s.max_flow_vertices.max(o.max_flow_vertices);
+}
+
+/// Order each connected component of `subgraph` into consecutive windows
+/// of `out` (component `c` seeded with `child_seed(seed, 0x1000 + c)`),
+/// on rayon when the subproblem is large.
+#[allow(clippy::too_many_arguments)]
+fn order_components(
+    subgraph: &Graph,
+    vtx_map: &[i32],
+    cc_label: &[i32],
+    ncc: usize,
+    out: &mut [i32],
+    opts: &KahipOptions,
+    seed: u64,
+) -> Result<KahipStats, OrderingError> {
+    let mut parts = Vec::with_capacity(ncc);
+    let mut rest: &mut [i32] = out;
+    for c in 0..ncc {
+        let (sub, map) = extract_by_label(subgraph, cc_label, c as i32);
+        let map_to_orig: Vec<i32> = map.iter().map(|&local| vtx_map[local as usize]).collect();
+        let (mine, tail) = std::mem::take(&mut rest).split_at_mut(sub.nvtxs as usize);
+        rest = tail;
+        parts.push((
+            sub,
+            map_to_orig,
+            mine,
+            child_seed(seed, TAG_COMPONENT + c as u64),
+        ));
+    }
+    let mut stats = KahipStats::default();
+    if subgraph.nvtxs as usize >= PAR_CUTOFF {
+        let intr = forwarded_interrupt();
+        let all: Vec<KahipStats> = shielded(|| {
+            parts
+                .into_par_iter()
+                .map(|(sub, map, mine, s)| {
+                    interrupt::scope(&intr, || recurse(&sub, &map, mine, opts, s))
+                })
+                .collect::<Result<_, _>>()
+        })?;
+        for s in &all {
+            merge(&mut stats, s);
+        }
+    } else {
+        for (sub, map, mine, s) in parts {
+            merge(&mut stats, &recurse(&sub, &map, mine, opts, s)?);
+        }
+    }
+    Ok(stats)
+}
+
+/// Order `subgraph` into `out` (`out[i]` is the original vertex at
+/// position `i` of this window): side A, then side B, separator last.
 fn recurse(
     subgraph: &Graph,
     vtx_map: &[i32],
-    offset: usize,
-    iperm: &mut [i32],
+    out: &mut [i32],
     opts: &KahipOptions,
-    rng: &mut SplitMix,
-    stats: &mut KahipStats,
-) -> Result<(), OrderingError> {
+    seed: u64,
+) -> Result<KahipStats, OrderingError> {
     // Issue #246: one interrupt check per recursion node. KaHIP polls only
     // here and after each bisection (not inside the multilevel/flow code),
     // so its overshoot past a deadline is bounded by one bisection.
     feral_ordering_core::interrupt::check()?;
+    let mut stats = KahipStats::default();
     let n = subgraph.nvtxs as usize;
+    debug_assert_eq!(out.len(), n);
     if n == 0 {
-        return Ok(());
+        return Ok(stats);
     }
     if n == 1 {
-        iperm[vtx_map[0] as usize] = offset as i32;
-        return Ok(());
+        out[0] = vtx_map[0];
+        return Ok(stats);
     }
 
     let (cc_label, ncc) = connected_components(subgraph);
     if ncc > 1 {
-        let mut off = offset;
-        for c in 0..ncc {
-            let (sub, map) = extract_by_label(subgraph, &cc_label, c as i32);
-            let map_to_orig: Vec<i32> = map.iter().map(|&local| vtx_map[local as usize]).collect();
-            let count = sub.nvtxs as usize;
-            recurse(&sub, &map_to_orig, off, iperm, opts, rng, stats)?;
-            off += count;
-        }
-        return Ok(());
+        return order_components(subgraph, vtx_map, &cc_label, ncc, out, opts, seed);
     }
 
     let switch = amd_switch_for(opts.mode);
     if n <= switch {
-        return amd_leaf(subgraph, vtx_map, offset, iperm);
+        amd_leaf(subgraph, vtx_map, out)?;
+        return Ok(stats);
     }
 
     // K5 + K4. With `node_refine` the separator is built at the
     // coarsest level and refined down the hierarchy; otherwise the
     // pre-2026-09-18 path refines the bisection and lifts once here.
+    let mut rng = SplitMix::new(child_seed(seed, TAG_BISECT));
     let labels = if opts.node_refine {
-        match multilevel_node_separator(subgraph, opts, rng, stats) {
+        match multilevel_node_separator(subgraph, opts, &mut rng, &mut stats) {
             Some(l) => l,
             // Degenerate (no cross edges at the coarsest level): fall
             // back to the bisection path below.
-            None => multilevel_bisection(subgraph, opts, rng, stats),
+            None => multilevel_bisection(subgraph, opts, &mut rng, &mut stats),
         }
     } else {
-        let labels = multilevel_bisection(subgraph, opts, rng, stats);
+        let labels = multilevel_bisection(subgraph, opts, &mut rng, &mut stats);
         let ug = graph_to_undirected(subgraph);
         match flow_node_separator(&ug, &labels, None) {
             Some(sep) => sep.part,
@@ -180,18 +251,19 @@ fn recurse(
     }
 
     if a_verts.is_empty() || b_verts.is_empty() {
-        return amd_leaf(subgraph, vtx_map, offset, iperm);
+        amd_leaf(subgraph, vtx_map, out)?;
+        return Ok(stats);
     }
 
     let na = a_verts.len();
     let nb = b_verts.len();
-    let ns = s_verts.len();
 
-    for (i, &v) in s_verts.iter().enumerate() {
-        let orig = vtx_map[v as usize];
-        iperm[orig as usize] = (offset + na + nb + i) as i32;
+    // Side A first, then side B, separator last.
+    let (out_a, rest) = out.split_at_mut(na);
+    let (out_b, out_s) = rest.split_at_mut(nb);
+    for (slot, &v) in out_s.iter_mut().zip(&s_verts) {
+        *slot = vtx_map[v as usize];
     }
-    let _ = ns;
 
     let (sub_a, map_a_local) = extract_by_list(subgraph, &a_verts);
     let map_a: Vec<i32> = map_a_local
@@ -204,17 +276,29 @@ fn recurse(
         .map(|&local| vtx_map[local as usize])
         .collect();
 
-    recurse(&sub_a, &map_a, offset, iperm, opts, rng, stats)?;
-    recurse(&sub_b, &map_b, offset + na, iperm, opts, rng, stats)?;
-    Ok(())
+    let seed_a = child_seed(seed, TAG_SIDE_A);
+    let seed_b = child_seed(seed, TAG_SIDE_B);
+    let (sa, sb) = if n >= PAR_CUTOFF {
+        let intr = forwarded_interrupt();
+        let (ra, rb) = shielded(|| {
+            rayon::join(
+                || interrupt::scope(&intr, || recurse(&sub_a, &map_a, out_a, opts, seed_a)),
+                || interrupt::scope(&intr, || recurse(&sub_b, &map_b, out_b, opts, seed_b)),
+            )
+        });
+        (ra?, rb?)
+    } else {
+        (
+            recurse(&sub_a, &map_a, out_a, opts, seed_a)?,
+            recurse(&sub_b, &map_b, out_b, opts, seed_b)?,
+        )
+    };
+    merge(&mut stats, &sa);
+    merge(&mut stats, &sb);
+    Ok(stats)
 }
 
-fn amd_leaf(
-    subgraph: &Graph,
-    vtx_map: &[i32],
-    offset: usize,
-    iperm: &mut [i32],
-) -> Result<(), OrderingError> {
+fn amd_leaf(subgraph: &Graph, vtx_map: &[i32], out: &mut [i32]) -> Result<(), OrderingError> {
     let n = subgraph.nvtxs as usize;
     if n == 0 {
         return Ok(());
@@ -223,9 +307,8 @@ fn amd_leaf(
     let pattern = CscPattern::new(n, &col_ptr, &row_idx).ok_or(OrderingError::MalformedInput)?;
     let perm_local = feral_amd::amd_order(&pattern)?;
     debug_assert_eq!(perm_local.len(), n);
-    for (new_pos, &local_id) in perm_local.iter().enumerate() {
-        let orig = vtx_map[local_id as usize];
-        iperm[orig as usize] = (offset + new_pos) as i32;
+    for (slot, &local_id) in out.iter_mut().zip(&perm_local) {
+        *slot = vtx_map[local_id as usize];
     }
     Ok(())
 }
@@ -338,23 +421,23 @@ fn build_induced(graph: &Graph, vtx_map: &[i32], local_id: &[i32]) -> Graph {
     }
 }
 
-fn invert_iperm(iperm: &[i32], n: usize) -> Result<Vec<i32>, OrderingError> {
-    let mut perm: Vec<i32> = vec![-1; n];
-    for (old, &new_pos) in iperm.iter().enumerate() {
-        if new_pos < 0 || (new_pos as usize) >= n {
+/// Check that `perm` (new -> old) is a bijection on `0..perm.len()`.
+fn check_permutation(perm: &[i32]) -> Result<(), OrderingError> {
+    let n = perm.len();
+    let mut seen = vec![false; n];
+    for &v in perm {
+        if v < 0 || (v as usize) >= n {
             return Err(OrderingError::Internal(
                 "kahip nd produced invalid permutation",
             ));
         }
-        let np = new_pos as usize;
-        if perm[np] >= 0 {
+        if std::mem::replace(&mut seen[v as usize], true) {
             return Err(OrderingError::Internal(
                 "kahip nd produced duplicate position",
             ));
         }
-        perm[np] = old as i32;
     }
-    Ok(perm)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -413,6 +496,39 @@ mod tests {
             assert!(!seen[p], "duplicate {}", p);
             seen[p] = true;
         }
+    }
+
+    #[test]
+    fn sibling_components_order_independently() {
+        // Two 40x40 grids side by side. Swapping the first for a different
+        // graph of the same size must not change how the second is ordered.
+        // Rayon runs siblings in any order, so neither may see state the
+        // other leaves behind (a shared RNG, say). `kahip_nd_inner` skips
+        // the data reduction, which works on the whole graph.
+        let k = 40;
+        let n1 = k * k;
+        let second: Vec<(usize, usize)> = grid_triples(k, k)
+            .iter()
+            .map(|&(i, j)| (i + n1, j + n1))
+            .collect();
+        let mut plain = grid_triples(k, k);
+        plain.extend(&second);
+        let mut other = grid_triples(k, k);
+        for r in 0..k - 1 {
+            for c in 0..k - 1 {
+                other.push((r * k + c, (r + 1) * k + c + 1));
+            }
+        }
+        other.extend(&second);
+        let opts = KahipOptions::default();
+        let order = |t: &[(usize, usize)]| {
+            let (cp, ri) = csc_from_triples(2 * n1, t);
+            let pat = CscPattern::new(2 * n1, &cp, &ri).unwrap();
+            kahip_nd_inner(&pat, &opts, &mut KahipStats::default()).unwrap()
+        };
+        let (a, b) = (order(&plain), order(&other));
+        assert!(a[..n1] != b[..n1], "the first components should differ");
+        assert!(a[n1..] == b[n1..], "the second component's order changed");
     }
 
     #[test]

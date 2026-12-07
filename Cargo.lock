@@ -250,6 +250,7 @@ dependencies = [
  "feral-amd",
  "feral-metis",
  "feral-ordering-core",
+ "rayon",
 ]
 
 [[package]]
@@ -272,6 +273,7 @@ dependencies = [
  "feral-amd",
  "feral-metis",
  "feral-ordering-core",
+ "rayon",
 ]
 
 [[package]]

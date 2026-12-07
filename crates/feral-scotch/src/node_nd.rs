@@ -23,8 +23,11 @@
 //!   directly instead of an upper bound.
 //!
 //! The numbering convention is "permutation" = new-position → old-id.
-//! Internally we populate `iperm[original_vertex] = new_position` and
-//! invert at the end.
+//! Each recursion node writes `out[i] = original vertex` into its own
+//! window of the output, side A, side B, then the separator. Every
+//! subproblem draws its randomness from its own seed, so subproblems of at
+//! least 4096 vertices run on rayon and the result doesn't depend on the
+//! thread count.
 
 use feral_metis::internals::coarsen::{coarsen, CoarsenCounters};
 use feral_metis::internals::fm_refine::refine_bisection;
@@ -34,7 +37,9 @@ use feral_metis::internals::initial_partition::{
 };
 use feral_metis::internals::rng::SplitMix;
 use feral_metis::MetisOptions;
+use feral_ordering_core::interrupt::{self, Interrupt};
 use feral_ordering_core::{CscPattern, OrderingError};
+use rayon::prelude::*;
 
 use crate::compress::compress_graph;
 use crate::halo_fm::halo_fm_refine;
@@ -56,84 +61,160 @@ pub(crate) fn scotch_nd_order(
     if opts.compress {
         if let Some(cg) = compress_graph(&graph, opts.compress_ratio) {
             stats.n_compressed_out = (n - cg.graph.nvtxs as usize) as u32;
-            let mut sub_iperm: Vec<i32> = vec![-1; cg.graph.nvtxs as usize];
-            let mut rng = SplitMix::new(opts.seed);
-            run_top(&cg.graph, &mut sub_iperm, opts, &mut rng, stats)?;
-            return expand_perm(&cg.vertex_map, &sub_iperm, n);
+            let mut sub_perm: Vec<i32> = vec![-1; cg.graph.nvtxs as usize];
+            run_top(&cg.graph, &mut sub_perm, opts, stats)?;
+            return expand_perm(&cg.vertex_map, &sub_perm, n);
         }
     }
 
-    let mut iperm: Vec<i32> = vec![-1; n];
-    let mut rng = SplitMix::new(opts.seed);
-    run_top(&graph, &mut iperm, opts, &mut rng, stats)?;
-    invert_iperm(&iperm, n)
+    let mut perm: Vec<i32> = vec![-1; n];
+    run_top(&graph, &mut perm, opts, stats)?;
+    check_permutation(&perm)?;
+    Ok(perm)
 }
 
-/// Walk the connected components of `graph`, dispatching each to
-/// `recurse` with a contiguous numbering window.
+/// Seed for a child task, a pure function of the parent's seed and a tag
+/// (the same derivation as feral-metis). Every random choice in the
+/// recursion derives from `opts.seed` through this, so the ordering
+/// doesn't depend on the order in which subproblems run.
+fn child_seed(parent: u64, tag: u64) -> u64 {
+    SplitMix::new(parent ^ tag.wrapping_mul(0xD1B5_4A32_D192_ED03)).next_u64()
+}
+
+const TAG_SIDE_A: u64 = 1;
+const TAG_SIDE_B: u64 = 2;
+const TAG_BISECT: u64 = 0x100;
+const TAG_COMPONENT: u64 = 0x1000;
+
+/// Subproblems with at least this many vertices fan out on rayon; smaller
+/// ones recurse serially, where task overhead would dominate.
+const PAR_CUTOFF: usize = 4096;
+
+/// The caller's interrupt, to re-install on rayon workers (the interrupt is
+/// thread-local). With no interrupt active this is one that never
+/// triggers, so a worker never sees another call's leftover interrupt.
+fn forwarded_interrupt() -> Interrupt {
+    interrupt::current().unwrap_or_default()
+}
+
+/// Run a rayon fan-out with the calling thread's interrupt set to one that
+/// never triggers. While this thread waits in `join` or `par_iter`, rayon
+/// can have it run unrelated jobs it steals, and those must not inherit
+/// this call's deadline. Our own closures re-install the forwarded
+/// interrupt themselves.
+fn shielded<R>(f: impl FnOnce() -> R) -> R {
+    interrupt::scope(&Interrupt::none(), f)
+}
+
+/// Add the per-subproblem counters of `o` into `s`. The top-level fields
+/// (`n_compressed_out`, `n_components`) are set once by the caller.
+fn merge(s: &mut ScotchStats, o: &ScotchStats) {
+    s.n_levels += o.n_levels;
+    s.n_separator_vertices += o.n_separator_vertices;
+    s.n_fm_passes += o.n_fm_passes;
+    s.n_amd_leaf_calls += o.n_amd_leaf_calls;
+}
+
+/// Split `graph` into its connected components and order each into its
+/// own window of `out`, in component order.
 fn run_top(
     graph: &Graph,
-    iperm: &mut [i32],
+    out: &mut [i32],
     opts: &ScotchOptions,
-    rng: &mut SplitMix,
     stats: &mut ScotchStats,
 ) -> Result<(), OrderingError> {
-    let n = graph.nvtxs as usize;
     let (cc_label, ncc) = connected_components(graph);
     stats.n_components = ncc as u32;
-    let mut offset: usize = 0;
-    for c in 0..ncc {
-        let (sub, vtx_map) = extract_by_label(graph, &cc_label, c as i32);
-        let count = sub.nvtxs as usize;
-        if count > 0 {
-            recurse(&sub, &vtx_map, offset, iperm, opts, rng, stats)?;
-        }
-        offset += count;
-    }
-    debug_assert_eq!(offset, n);
+    let all: Vec<i32> = (0..graph.nvtxs).collect();
+    let sc = order_components(graph, &all, &cc_label, ncc, out, opts, opts.seed)?;
+    merge(stats, &sc);
     Ok(())
 }
 
+/// Order each connected component of `subgraph` into consecutive windows
+/// of `out` (component `c` seeded with `child_seed(seed, 0x1000 + c)`),
+/// on rayon when the subproblem is large.
+#[allow(clippy::too_many_arguments)]
+fn order_components(
+    subgraph: &Graph,
+    vtx_map: &[i32],
+    cc_label: &[i32],
+    ncc: usize,
+    out: &mut [i32],
+    opts: &ScotchOptions,
+    seed: u64,
+) -> Result<ScotchStats, OrderingError> {
+    let mut parts = Vec::with_capacity(ncc);
+    let mut rest: &mut [i32] = out;
+    for c in 0..ncc {
+        let (sub, map) = extract_by_label(subgraph, cc_label, c as i32);
+        let map_to_orig: Vec<i32> = map.iter().map(|&local| vtx_map[local as usize]).collect();
+        let (mine, tail) = std::mem::take(&mut rest).split_at_mut(sub.nvtxs as usize);
+        rest = tail;
+        parts.push((
+            sub,
+            map_to_orig,
+            mine,
+            child_seed(seed, TAG_COMPONENT + c as u64),
+        ));
+    }
+    let mut stats = ScotchStats::default();
+    if subgraph.nvtxs as usize >= PAR_CUTOFF {
+        let intr = forwarded_interrupt();
+        let all: Vec<ScotchStats> = shielded(|| {
+            parts
+                .into_par_iter()
+                .map(|(sub, map, mine, s)| {
+                    interrupt::scope(&intr, || recurse(&sub, &map, mine, opts, s))
+                })
+                .collect::<Result<_, _>>()
+        })?;
+        for s in &all {
+            merge(&mut stats, s);
+        }
+    } else {
+        for (sub, map, mine, s) in parts {
+            merge(&mut stats, &recurse(&sub, &map, mine, opts, s)?);
+        }
+    }
+    Ok(stats)
+}
+
+/// Order `subgraph` into `out` (`out[i]` is the original vertex at
+/// position `i` of this window): side A, then side B, separator last.
 fn recurse(
     subgraph: &Graph,
     vtx_map: &[i32],
-    offset: usize,
-    iperm: &mut [i32],
+    out: &mut [i32],
     opts: &ScotchOptions,
-    rng: &mut SplitMix,
-    stats: &mut ScotchStats,
-) -> Result<(), OrderingError> {
+    seed: u64,
+) -> Result<ScotchStats, OrderingError> {
     // Issue #246: one interrupt check per recursion node.
     feral_ordering_core::interrupt::check()?;
+    let mut stats = ScotchStats::default();
     let n = subgraph.nvtxs as usize;
+    debug_assert_eq!(out.len(), n);
     if n == 0 {
-        return Ok(());
+        return Ok(stats);
     }
     if n == 1 {
-        iperm[vtx_map[0] as usize] = offset as i32;
-        return Ok(());
+        out[0] = vtx_map[0];
+        return Ok(stats);
     }
 
     // Sub-problem may be disconnected after a prior bisection.
     let (cc_label, ncc) = connected_components(subgraph);
     if ncc > 1 {
-        let mut off = offset;
-        for c in 0..ncc {
-            let (sub, map) = extract_by_label(subgraph, &cc_label, c as i32);
-            let map_to_orig: Vec<i32> = map.iter().map(|&local| vtx_map[local as usize]).collect();
-            let count = sub.nvtxs as usize;
-            recurse(&sub, &map_to_orig, off, iperm, opts, rng, stats)?;
-            off += count;
-        }
-        return Ok(());
+        return order_components(subgraph, vtx_map, &cc_label, ncc, out, opts, seed);
     }
 
     if n <= opts.amd_switch as usize {
-        amd_leaf(subgraph, vtx_map, offset, iperm, stats)?;
-        return Ok(());
+        amd_leaf(subgraph, vtx_map, out, &mut stats)?;
+        return Ok(stats);
     }
 
-    let labels = multilevel_node_bisection(subgraph, opts, rng, stats);
+    let mut rng = SplitMix::new(child_seed(seed, TAG_BISECT));
+    let labels = multilevel_node_bisection(subgraph, opts, &mut rng, &mut stats);
     // Issue #246: an interrupted bisection returns early with labels that
     // may not match `subgraph`; never use them.
     feral_ordering_core::interrupt::check()?;
@@ -151,18 +232,19 @@ fn recurse(
 
     // Degenerate bisection: fall back to AMD on the whole subgraph.
     if a_verts.is_empty() || b_verts.is_empty() {
-        amd_leaf(subgraph, vtx_map, offset, iperm, stats)?;
-        return Ok(());
+        amd_leaf(subgraph, vtx_map, out, &mut stats)?;
+        return Ok(stats);
     }
 
     stats.n_separator_vertices += s_verts.len() as u32;
     let na = a_verts.len();
     let nb = b_verts.len();
 
-    // Number separator last: positions [offset + na + nb, offset + n).
-    for (i, &v) in s_verts.iter().enumerate() {
-        let orig = vtx_map[v as usize];
-        iperm[orig as usize] = (offset + na + nb + i) as i32;
+    // Side A first, then side B, separator last.
+    let (out_a, rest) = out.split_at_mut(na);
+    let (out_b, out_s) = rest.split_at_mut(nb);
+    for (slot, &v) in out_s.iter_mut().zip(&s_verts) {
+        *slot = vtx_map[v as usize];
     }
 
     let (sub_a, map_a_local) = extract_by_list(subgraph, &a_verts);
@@ -176,9 +258,26 @@ fn recurse(
         .map(|&local| vtx_map[local as usize])
         .collect();
 
-    recurse(&sub_a, &map_a, offset, iperm, opts, rng, stats)?;
-    recurse(&sub_b, &map_b, offset + na, iperm, opts, rng, stats)?;
-    Ok(())
+    let seed_a = child_seed(seed, TAG_SIDE_A);
+    let seed_b = child_seed(seed, TAG_SIDE_B);
+    let (sa, sb) = if n >= PAR_CUTOFF {
+        let intr = forwarded_interrupt();
+        let (ra, rb) = shielded(|| {
+            rayon::join(
+                || interrupt::scope(&intr, || recurse(&sub_a, &map_a, out_a, opts, seed_a)),
+                || interrupt::scope(&intr, || recurse(&sub_b, &map_b, out_b, opts, seed_b)),
+            )
+        });
+        (ra?, rb?)
+    } else {
+        (
+            recurse(&sub_a, &map_a, out_a, opts, seed_a)?,
+            recurse(&sub_b, &map_b, out_b, opts, seed_b)?,
+        )
+    };
+    merge(&mut stats, &sa);
+    merge(&mut stats, &sb);
+    Ok(stats)
 }
 
 /// SCOTCH multilevel node bisection: coarsen → best-of-`n_sep_trials`
@@ -364,8 +463,7 @@ fn multilevel_node_bisection(
 fn amd_leaf(
     subgraph: &Graph,
     vtx_map: &[i32],
-    offset: usize,
-    iperm: &mut [i32],
+    out: &mut [i32],
     stats: &mut ScotchStats,
 ) -> Result<(), OrderingError> {
     stats.n_amd_leaf_calls += 1;
@@ -377,9 +475,8 @@ fn amd_leaf(
     let pattern = CscPattern::new(n, &col_ptr, &row_idx).ok_or(OrderingError::MalformedInput)?;
     let perm_local = feral_amd::amd_order(&pattern)?;
     debug_assert_eq!(perm_local.len(), n);
-    for (new_pos, &local_id) in perm_local.iter().enumerate() {
-        let orig = vtx_map[local_id as usize];
-        iperm[orig as usize] = (offset + new_pos) as i32;
+    for (slot, &local_id) in out.iter_mut().zip(&perm_local) {
+        *slot = vtx_map[local_id as usize];
     }
     Ok(())
 }
@@ -494,31 +591,29 @@ fn build_induced(graph: &Graph, vtx_map: &[i32], local_id: &[i32]) -> Graph {
     }
 }
 
-/// Invert an iperm (`old → new`) into a perm (`new → old`), validating
-/// that every new position is filled exactly once.
-fn invert_iperm(iperm: &[i32], n: usize) -> Result<Vec<i32>, OrderingError> {
-    let mut perm: Vec<i32> = vec![-1; n];
-    for (old, &new_pos) in iperm.iter().enumerate() {
-        if new_pos < 0 || (new_pos as usize) >= n {
+/// Check that `perm` (new -> old) is a bijection on `0..perm.len()`.
+fn check_permutation(perm: &[i32]) -> Result<(), OrderingError> {
+    let n = perm.len();
+    let mut seen = vec![false; n];
+    for &v in perm {
+        if v < 0 || (v as usize) >= n {
             return Err(OrderingError::Internal(
                 "scotch nd produced invalid permutation",
             ));
         }
-        let np = new_pos as usize;
-        if perm[np] >= 0 {
+        if std::mem::replace(&mut seen[v as usize], true) {
             return Err(OrderingError::Internal(
                 "scotch nd produced duplicate position",
             ));
         }
-        perm[np] = old as i32;
     }
-    Ok(perm)
+    Ok(())
 }
 
 /// Expand a permutation produced on a compressed graph into a
 /// permutation on the original vertex set.
 ///
-/// `sub_iperm[c]` gives the new position of compressed vertex `c`.
+/// `sub_perm[i]` is the compressed vertex at new position `i`.
 /// Each compressed vertex represents a contiguous *block* in the
 /// expanded numbering: members of a supervariable are placed
 /// consecutively in the order recorded by `vertex_map[c]`. The block
@@ -526,31 +621,21 @@ fn invert_iperm(iperm: &[i32], n: usize) -> Result<Vec<i32>, OrderingError> {
 /// representatives come earlier in the ND ordering.
 fn expand_perm(
     vertex_map: &[Vec<i32>],
-    sub_iperm: &[i32],
+    sub_perm: &[i32],
     n_orig: usize,
 ) -> Result<Vec<i32>, OrderingError> {
-    let n_sub = sub_iperm.len();
-    if vertex_map.len() != n_sub {
+    if vertex_map.len() != sub_perm.len() {
         return Err(OrderingError::Internal(
-            "scotch compression: vertex_map / sub_iperm size mismatch",
+            "scotch compression: vertex_map / sub_perm size mismatch",
         ));
     }
-    // Invert sub_iperm (compressed): sub_perm[new_sub_pos] = compressed id.
-    let mut sub_perm: Vec<i32> = vec![-1; n_sub];
-    for (c, &np) in sub_iperm.iter().enumerate() {
-        if np < 0 || (np as usize) >= n_sub {
-            return Err(OrderingError::Internal(
-                "scotch compression: invalid sub-permutation",
-            ));
-        }
-        sub_perm[np as usize] = c as i32;
-    }
+    check_permutation(sub_perm)?;
 
     // Walk new positions in order; for each compressed vertex, emit
     // its members in original-id order (vertex_map is already sorted
     // ascending by construction in compress.rs).
     let mut perm: Vec<i32> = Vec::with_capacity(n_orig);
-    for &c in &sub_perm {
+    for &c in sub_perm {
         if c < 0 {
             return Err(OrderingError::Internal(
                 "scotch compression: incomplete sub-permutation",
@@ -573,6 +658,41 @@ mod tests {
     use super::*;
     use feral_ordering_core::CscPattern;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn sibling_components_order_independently() {
+        // Two 40x40 grids side by side. Swapping the first for a different
+        // graph of the same size must not change how the second is ordered.
+        // Rayon runs siblings in any order, so neither may see state the
+        // other leaves behind (a shared RNG, say).
+        let k = 40;
+        let n1 = k * k;
+        let second: Vec<(usize, usize)> = grid_triples(k, k)
+            .iter()
+            .map(|&(i, j)| (i + n1, j + n1))
+            .collect();
+        let mut plain = grid_triples(k, k);
+        plain.extend(&second);
+        let mut other = grid_triples(k, k);
+        for r in 0..k - 1 {
+            for c in 0..k - 1 {
+                other.push((r * k + c, (r + 1) * k + c + 1));
+            }
+        }
+        other.extend(&second);
+        let opts = ScotchOptions {
+            compress: false,
+            ..ScotchOptions::default()
+        };
+        let order = |t: &[(usize, usize)]| {
+            let (cp, ri) = csc_from_triples(2 * n1, t);
+            let pat = CscPattern::new(2 * n1, &cp, &ri).unwrap();
+            scotch_nd_order(&pat, &opts, &mut ScotchStats::default()).unwrap()
+        };
+        let (a, b) = (order(&plain), order(&other));
+        assert!(a[..n1] != b[..n1], "the first components should differ");
+        assert!(a[n1..] == b[n1..], "the second component's order changed");
+    }
 
     fn csc_from_triples(n: usize, triples: &[(usize, usize)]) -> (Vec<i32>, Vec<i32>) {
         let mut set: BTreeSet<(usize, usize)> = BTreeSet::new();

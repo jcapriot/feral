@@ -19,5 +19,6 @@ name = "feral_kahip"
 feral-ordering-core = { path = "../feral-ordering-core", version = "0.3" }
 feral-amd = { path = "../feral-amd", version = "0.3" }
 feral-metis = { path = "../feral-metis", version = "0.4" }
+rayon = "1.10"
 
 [dev-dependencies]
