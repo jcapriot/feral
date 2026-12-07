@@ -280,6 +280,30 @@ fn recurse(
     Ok(stats)
 }
 
+/// The `MetisOptions` that drive the shared coarsening framework for
+/// SCOTCH. SCOTCH defaults map onto the same knobs (coarsen_floor,
+/// two_hop_ratio_threshold). The seed is forwarded so the coarsening
+/// matching is deterministic per `ScotchOptions::seed`.
+fn coarsen_options(opts: &ScotchOptions) -> MetisOptions {
+    MetisOptions {
+        seed: opts.seed,
+        niparts: opts.n_sep_trials,
+        coarsen_floor: opts.coarsen_floor,
+        nd_to_amd_switch: opts.amd_switch,
+        // SCOTCH uses 0.85 for the same dense-fallback role as METIS.
+        two_hop_ratio_threshold: 0.85,
+        max_imbalance: opts.max_imbalance,
+        fm_passes: opts.fm_pass_cap,
+        // Lowest-id heavy-edge matching, which SCOTCH was tuned on.
+        // feral-metis's own default (random ties) changes these orderings.
+        matching: 0,
+        // Inherit any other MetisOptions knobs from the upstream
+        // defaults. SCOTCH-specific dense-quotient handling lives in
+        // its own driver, not here.
+        ..MetisOptions::default()
+    }
+}
+
 /// SCOTCH multilevel node bisection: coarsen → best-of-`n_sep_trials`
 /// initial bisection → uncoarsen with halo FM → direct vertex
 /// separator. Returns labels in `{PART_A, PART_B, PART_SEP}`.
@@ -289,24 +313,7 @@ fn multilevel_node_bisection(
     rng: &mut SplitMix,
     stats: &mut ScotchStats,
 ) -> Vec<u8> {
-    // Build a MetisOptions to drive the shared coarsening framework.
-    // SCOTCH defaults map onto the same knobs (coarsen_floor,
-    // two_hop_ratio_threshold). The seed is forwarded so the
-    // coarsening matching is deterministic per ScotchOptions::seed.
-    let metis_opts = MetisOptions {
-        seed: opts.seed,
-        niparts: opts.n_sep_trials,
-        coarsen_floor: opts.coarsen_floor,
-        nd_to_amd_switch: opts.amd_switch,
-        // SCOTCH uses 0.85 for the same dense-fallback role as METIS.
-        two_hop_ratio_threshold: 0.85,
-        max_imbalance: opts.max_imbalance,
-        fm_passes: opts.fm_pass_cap,
-        // Inherit any new MetisOptions knobs from the upstream
-        // defaults. SCOTCH-specific dense-quotient handling lives in
-        // its own driver, not here.
-        ..MetisOptions::default()
-    };
+    let metis_opts = coarsen_options(opts);
     let mut counters = CoarsenCounters::default();
     let levels = coarsen(graph, &metis_opts, rng, &mut counters);
     stats.n_levels += levels.len() as u32;
@@ -658,6 +665,13 @@ mod tests {
     use super::*;
     use feral_ordering_core::CscPattern;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn coarsening_keeps_lowest_id_matching() {
+        // feral-metis switched its default to random ties (matching = 2).
+        // This driver was tuned on lowest-id ties and must not inherit that.
+        assert_eq!(coarsen_options(&ScotchOptions::default()).matching, 0);
+    }
 
     #[test]
     fn sibling_components_order_independently() {

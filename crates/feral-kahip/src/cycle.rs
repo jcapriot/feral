@@ -25,6 +25,26 @@ use crate::node_separator::flow_node_separator;
 use crate::{KahipMode, KahipOptions, KahipStats};
 use feral_metis::internals::fm_refine::refine_separator_fm;
 
+/// The `MetisOptions` that drive the shared coarsening framework for
+/// KaHIP's V-cycles. KaHIP only uses `MetisOptions` for coarsening,
+/// which ignores the dense-quotient fields.
+fn coarsen_options(opts: &KahipOptions) -> MetisOptions {
+    let p = tune(opts.mode);
+    MetisOptions {
+        seed: opts.seed,
+        niparts: p.n_sep_trials,
+        coarsen_floor: p.coarsen_floor,
+        nd_to_amd_switch: p.amd_switch,
+        two_hop_ratio_threshold: 0.85,
+        max_imbalance: p.max_imbalance,
+        fm_passes: p.fm_pass_cap,
+        // Lowest-id heavy-edge matching, which KaHIP was tuned on.
+        // feral-metis's own default (random ties) changes these orderings.
+        matching: 0,
+        ..MetisOptions::default()
+    }
+}
+
 /// Multilevel **node separator**. Returns labels in
 /// `{PART_A, PART_B, PART_SEP}`.
 ///
@@ -46,16 +66,7 @@ pub(crate) fn multilevel_node_separator(
     stats: &mut KahipStats,
 ) -> Option<Vec<u8>> {
     let p = tune(opts.mode);
-    let metis_opts = MetisOptions {
-        seed: opts.seed,
-        niparts: p.n_sep_trials,
-        coarsen_floor: p.coarsen_floor,
-        nd_to_amd_switch: p.amd_switch,
-        two_hop_ratio_threshold: 0.85,
-        max_imbalance: p.max_imbalance,
-        fm_passes: p.fm_pass_cap,
-        ..MetisOptions::default()
-    };
+    let metis_opts = coarsen_options(opts);
 
     let mut counters = CoarsenCounters::default();
     let levels = coarsen(graph, &metis_opts, rng, &mut counters);
@@ -121,20 +132,7 @@ pub(crate) fn multilevel_bisection(
 ) -> Vec<u8> {
     let p = tune(opts.mode);
 
-    let metis_opts = MetisOptions {
-        seed: opts.seed,
-        niparts: p.n_sep_trials,
-        coarsen_floor: p.coarsen_floor,
-        nd_to_amd_switch: p.amd_switch,
-        two_hop_ratio_threshold: 0.85,
-        max_imbalance: p.max_imbalance,
-        fm_passes: p.fm_pass_cap,
-        // Inherit any new MetisOptions knobs (e.g. dense quotient)
-        // from upstream defaults. KaHIP only uses MetisOptions to
-        // drive the shared coarsening framework, which ignores the
-        // dense-quotient fields.
-        ..MetisOptions::default()
-    };
+    let metis_opts = coarsen_options(opts);
 
     let mut counters = CoarsenCounters::default();
     let levels = coarsen(graph, &metis_opts, rng, &mut counters);
@@ -297,6 +295,13 @@ mod tests {
     use feral_metis::internals::initial_partition::PART_B;
     use feral_ordering_core::CscPattern;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn coarsening_keeps_lowest_id_matching() {
+        // feral-metis switched its default to random ties (matching = 2).
+        // This driver was tuned on lowest-id ties and must not inherit that.
+        assert_eq!(coarsen_options(&KahipOptions::default()).matching, 0);
+    }
 
     fn csc_from_triples(n: usize, triples: &[(usize, usize)]) -> (Vec<i32>, Vec<i32>) {
         let mut set: BTreeSet<(usize, usize)> = BTreeSet::new();
