@@ -807,6 +807,7 @@ fn to_contract_pattern_bufs(pattern: &CscPattern) -> Result<(Vec<i32>, Vec<i32>)
 fn run_external_ordering(
     pattern: &CscPattern,
     method: &OrderingMethod,
+    threads: &crate::Threads,
 ) -> Result<(Vec<usize>, OrderingMethod), FeralError> {
     // Caller-supplied ordering (issue #107): no ordering-crate call. The
     // permutation is validated as a bijection of `0..n` by
@@ -838,9 +839,18 @@ fn run_external_ordering(
     let perm_i32 = match method {
         OrderingMethod::Amd => feral_amd::amd_order(&pat),
         OrderingMethod::Amf => feral_amf::amf_order(&pat),
-        OrderingMethod::MetisND => feral_metis::metis_order(&pat),
+        OrderingMethod::MetisND => {
+            let opts = feral_metis::MetisOptions {
+                threads: threads.clone(),
+                ..Default::default()
+            };
+            feral_metis::metis_order_full(&pat, &opts).map(|(perm, _, _)| perm)
+        }
         OrderingMethod::ScotchND => {
-            let opts = feral_scotch::ScotchOptions::default();
+            let opts = feral_scotch::ScotchOptions {
+                threads: threads.clone(),
+                ..Default::default()
+            };
             feral_scotch::scotch_order_full(&pat, &opts).map(|(perm, _, sstats)| {
                 if sstats.n_separator_vertices == 0 {
                     actual = OrderingMethod::Amd;
@@ -848,7 +858,13 @@ fn run_external_ordering(
                 perm
             })
         }
-        OrderingMethod::KahipND => feral_kahip::kahip_order(&pat),
+        OrderingMethod::KahipND => {
+            let opts = feral_kahip::KahipOptions {
+                threads: threads.clone(),
+                ..Default::default()
+            };
+            feral_kahip::kahip_order_full(&pat, &opts).map(|(perm, _, _)| perm)
+        }
         OrderingMethod::External(_) => {
             unreachable!("External is returned before this match")
         }
@@ -1407,11 +1423,14 @@ pub fn symbolic_factorize_with_method(
     snode_params: &SupernodeParams,
     method: OrderingMethod,
 ) -> Result<SymbolicFactorization, FeralError> {
-    // Issue #246: install the caller's interrupt (if any) for the whole
-    // analysis, so every ordering crate and MC64 below can poll it.
-    feral_ordering_core::interrupt::scope_if(snode_params.interrupt.as_ref(), || {
-        interrupt_check("entry")?;
-        symbolic_factorize_with_method_inner(matrix, snode_params, method)
+    // Run in the pool `snode_params.threads` names (issue #154), then
+    // install the caller's interrupt (if any) for the whole analysis, so
+    // every ordering crate and MC64 below can poll it (issue #246).
+    snode_params.threads.run(|| {
+        feral_ordering_core::interrupt::scope_if(snode_params.interrupt.as_ref(), || {
+            interrupt_check("entry")?;
+            symbolic_factorize_with_method_inner(matrix, snode_params, method)
+        })
     })
 }
 
@@ -1631,7 +1650,7 @@ fn symbolic_prefix_concrete(
     // `ordering` stage.
     let record_ordering = |pat: &CscPattern| -> Result<(Vec<usize>, OrderingMethod), FeralError> {
         let t_ord = prof.map(|_| std::time::Instant::now());
-        let r = run_external_ordering(pat, &method)?;
+        let r = run_external_ordering(pat, &method, &snode_params.threads)?;
         if let Some(t) = t_ord {
             record_stage(prof, "ordering", t);
         }

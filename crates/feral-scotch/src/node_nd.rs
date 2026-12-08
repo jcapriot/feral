@@ -159,7 +159,7 @@ fn order_components(
         ));
     }
     let mut stats = ScotchStats::default();
-    if subgraph.nvtxs as usize >= PAR_CUTOFF {
+    if subgraph.nvtxs as usize >= PAR_CUTOFF && !opts.threads.is_serial() {
         let intr = forwarded_interrupt();
         let all: Vec<ScotchStats> = shielded(|| {
             parts
@@ -260,7 +260,7 @@ fn recurse(
 
     let seed_a = child_seed(seed, TAG_SIDE_A);
     let seed_b = child_seed(seed, TAG_SIDE_B);
-    let (sa, sb) = if n >= PAR_CUTOFF {
+    let (sa, sb) = if n >= PAR_CUTOFF && !opts.threads.is_serial() {
         let intr = forwarded_interrupt();
         let (ra, rb) = shielded(|| {
             rayon::join(

@@ -151,7 +151,7 @@ fn recurse(
                 child_seed(seed, TAG_COMPONENT + c as u64),
             ));
         }
-        if collect.is_none() && n >= PAR_CUTOFF {
+        if collect.is_none() && n >= PAR_CUTOFF && !opts.threads.is_serial() {
             let intr = forwarded_interrupt();
             let all: Vec<MetisStats> = shielded(|| {
                 parts
@@ -231,7 +231,7 @@ fn recurse(
 
     let seed_a = child_seed(seed, TAG_SIDE_A);
     let seed_b = child_seed(seed, TAG_SIDE_B);
-    let (sa, sb) = if collect.is_none() && n >= PAR_CUTOFF {
+    let (sa, sb) = if collect.is_none() && n >= PAR_CUTOFF && !opts.threads.is_serial() {
         let intr = forwarded_interrupt();
         let (ra, rb) = shielded(|| {
             rayon::join(
@@ -294,17 +294,18 @@ pub(crate) fn node_bisection(
         let interrupted = interrupt::poll();
         (labels, t, st, interrupted)
     };
-    let results: Vec<RunResult> = if runs > 1 && graph.nvtxs as usize >= PAR_CUTOFF {
-        let intr = forwarded_interrupt();
-        shielded(|| {
-            (0..runs)
-                .into_par_iter()
-                .map(|k| interrupt::scope(&intr, || run(k)))
-                .collect()
-        })
-    } else {
-        (0..runs).map(run).collect()
-    };
+    let results: Vec<RunResult> =
+        if runs > 1 && graph.nvtxs as usize >= PAR_CUTOFF && !opts.threads.is_serial() {
+            let intr = forwarded_interrupt();
+            shielded(|| {
+                (0..runs)
+                    .into_par_iter()
+                    .map(|k| interrupt::scope(&intr, || run(k)))
+                    .collect()
+            })
+        } else {
+            (0..runs).map(run).collect()
+        };
     let results = results
         .into_iter()
         .map(|(labels, t, st, interrupted)| {

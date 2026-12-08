@@ -147,6 +147,15 @@ pub struct SupernodeParams {
     ///
     /// [`FeralError::Interrupted`]: crate::error::FeralError::Interrupted
     pub interrupt: Option<crate::Interrupt>,
+    /// Which rayon pool the symbolic phase runs in: the ordering crates'
+    /// nested dissection and the parallel infinity-norm pass of the MC64
+    /// matching. Defaults to [`Threads::Current`](crate::Threads::Current),
+    /// the caller's pool (rayon's global pool outside any `install`).
+    /// [`Threads::Serial`](crate::Threads::Serial) keeps the whole phase on
+    /// the calling thread. A [`Solver`](crate::Solver) sets this itself, to
+    /// its own pool or to `Serial` (issue #154). The analysis does not
+    /// depend on it.
+    pub threads: crate::Threads,
 }
 
 /// Phase 2.12 amalgamation strategy selector. See
@@ -206,6 +215,7 @@ impl Default for SupernodeParams {
             symbolic_profiler: None,
             max_factor_bytes: None,
             interrupt: None,
+            threads: crate::Threads::Current,
         }
     }
 }

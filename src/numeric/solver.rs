@@ -37,6 +37,7 @@ use crate::symbolic::{
     symbolic_factorize_with_method, OrderingMethod, SymbolicFactorization, SymbolicProfileReport,
     SymbolicProfiler,
 };
+use crate::Threads;
 use std::sync::{Arc, Mutex};
 
 /// Snapshot of per-`factor()` diagnostic state for issue #52
@@ -952,6 +953,18 @@ impl Solver {
         self.parallel_pool.as_ref().map(std::sync::Arc::clone)
     }
 
+    /// The pool the symbolic phase runs in (issue #154): this solver's own
+    /// pool when the parallel driver is on and the pool can be built,
+    /// otherwise the calling thread. Never rayon's global pool.
+    fn analysis_threads(&mut self) -> Threads {
+        if self.use_parallel {
+            if let Some(p) = self.ensure_parallel_pool() {
+                return Threads::Pool(p);
+            }
+        }
+        Threads::Serial
+    }
+
     /// Toggle the rayon-parallel multifrontal driver. The default is
     /// derived from the platform — see
     /// [`Solver::default_use_parallel`] — and is `true` on an
@@ -1782,6 +1795,8 @@ impl Solver {
         if !escalation {
             let mut sp = self.snode_params.clone();
             sp.symbolic_profiler = None;
+            // Same pool as the factorization being trialled (issue #154).
+            sp.threads = pool.map_or(Threads::Serial, |p| Threads::Pool(Arc::clone(p)));
             if self.ordering_escalated {
                 sp.preprocess = OrderingPreprocess::LdltCompress;
             }
@@ -2077,30 +2092,24 @@ impl Solver {
             // clone of `snode_params`. The clone is needed because
             // `symbolic_factorize_with_method` takes `&SupernodeParams`
             // and the field on `Solver` must keep its caller-supplied
-            // configuration intact across factor() calls. When
-            // profiling is off, we pass `&self.snode_params` directly
-            // — zero allocation, byte-identical to pre-issue-52
-            // behavior.
+            // configuration intact across factor() calls. The clone also
+            // carries the pool the analysis runs in (issue #154).
             // Issue #102 follow-up: after escalation, force `LdltCompress`
             // (its MC64 matching stabilizes the near-singular pivots the fast
             // `None` ordering mishandled). Otherwise use the caller's config.
-            let escalated = self.ordering_escalated;
-            let result = if self.profiling_enabled || escalated {
-                let mut sp = self.snode_params.clone();
-                if self.profiling_enabled {
-                    let arc = Arc::new(Mutex::new(SymbolicProfiler::new()));
-                    self.last_symbolic_profiler = Some(Arc::clone(&arc));
-                    sp.symbolic_profiler = Some(arc);
-                }
-                if escalated {
-                    sp.preprocess = crate::symbolic::OrderingPreprocess::LdltCompress;
-                }
-                // `OrderingMethod` is no longer `Copy` (the `External`
-                // variant carries a `Vec`); clone the configured ordering.
-                symbolic_factorize_with_method(matrix, &sp, self.ordering.clone())
-            } else {
-                symbolic_factorize_with_method(matrix, &self.snode_params, self.ordering.clone())
-            };
+            let mut sp = self.snode_params.clone();
+            sp.threads = self.analysis_threads();
+            if self.profiling_enabled {
+                let arc = Arc::new(Mutex::new(SymbolicProfiler::new()));
+                self.last_symbolic_profiler = Some(Arc::clone(&arc));
+                sp.symbolic_profiler = Some(arc);
+            }
+            if self.ordering_escalated {
+                sp.preprocess = crate::symbolic::OrderingPreprocess::LdltCompress;
+            }
+            // `OrderingMethod` is no longer `Copy` (the `External`
+            // variant carries a `Vec`); clone the configured ordering.
+            let result = symbolic_factorize_with_method(matrix, &sp, self.ordering.clone());
             match result {
                 Ok(sym) => {
                     self.symbolic_call_count += 1;

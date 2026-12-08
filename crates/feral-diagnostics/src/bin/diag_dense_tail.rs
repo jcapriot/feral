@@ -63,6 +63,7 @@ fn configs() -> Vec<ConfigSpec> {
                 symbolic_profiler: None,
                 max_factor_bytes: None,
                 interrupt: None,
+                threads: feral::Threads::Current,
             },
         },
         ConfigSpec {
@@ -76,6 +77,7 @@ fn configs() -> Vec<ConfigSpec> {
                 symbolic_profiler: None,
                 max_factor_bytes: None,
                 interrupt: None,
+                threads: feral::Threads::Current,
             },
         },
         ConfigSpec {
@@ -89,6 +91,7 @@ fn configs() -> Vec<ConfigSpec> {
                 symbolic_profiler: None,
                 max_factor_bytes: None,
                 interrupt: None,
+                threads: feral::Threads::Current,
             },
         },
         ConfigSpec {
@@ -102,6 +105,7 @@ fn configs() -> Vec<ConfigSpec> {
                 symbolic_profiler: None,
                 max_factor_bytes: None,
                 interrupt: None,
+                threads: feral::Threads::Current,
             },
         },
         ConfigSpec {
@@ -115,6 +119,7 @@ fn configs() -> Vec<ConfigSpec> {
                 symbolic_profiler: None,
                 max_factor_bytes: None,
                 interrupt: None,
+                threads: feral::Threads::Current,
             },
         },
     ]
