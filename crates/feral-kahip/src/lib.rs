@@ -38,6 +38,7 @@
 #![deny(missing_docs)]
 
 pub use feral_ordering_core::interrupt::Interrupt;
+pub use feral_ordering_core::threads::Threads;
 pub use feral_ordering_core::{CscPattern, OrderingError, OrderingStats, CONTRACT_VERSION};
 
 // Phase K1: data reduction (Ost-Schulz-Strash 2021). Wired into the
@@ -145,6 +146,10 @@ pub struct KahipOptions {
     /// then FM-refined down the hierarchy. Evidence in
     /// `dev/research/scotch-kahip-node-separator-2026-09-18.md`.
     pub node_refine: bool,
+    /// Which rayon pool nested dissection runs in. Defaults to
+    /// [`Threads::Current`], the caller's pool (rayon's global pool
+    /// outside any `install`). The permutation does not depend on it.
+    pub threads: Threads,
 }
 
 impl Default for KahipOptions {
@@ -153,6 +158,7 @@ impl Default for KahipOptions {
             seed: 1,
             mode: KahipMode::default(),
             node_refine: true,
+            threads: Threads::Current,
         }
     }
 }
@@ -201,6 +207,14 @@ pub fn kahip_order_interruptible(
 /// produce them at the ordering boundary; they belong to a downstream
 /// symbolic analysis.
 pub fn kahip_order_full(
+    pattern: &CscPattern<'_>,
+    opts: &KahipOptions,
+) -> Result<(Vec<i32>, OrderingStats, KahipStats), OrderingError> {
+    opts.threads.run(|| kahip_order_in_place(pattern, opts))
+}
+
+/// [`kahip_order_full`] on the calling thread's pool.
+fn kahip_order_in_place(
     pattern: &CscPattern<'_>,
     opts: &KahipOptions,
 ) -> Result<(Vec<i32>, OrderingStats, KahipStats), OrderingError> {

@@ -71,6 +71,7 @@ pub mod internals {
 }
 
 pub use feral_ordering_core::interrupt::Interrupt;
+pub use feral_ordering_core::threads::Threads;
 pub use feral_ordering_core::{CscPattern, OrderingError, OrderingStats, CONTRACT_VERSION};
 
 /// Tunable parameters for METIS nested-dissection ordering.
@@ -212,6 +213,10 @@ pub struct MetisOptions {
     /// domains' boundary cliques would exceed 2e8 entries. `2` is the same
     /// with AMD's dense-row deferral off for the multisector.
     pub multisection: u32,
+    /// Which rayon pool nested dissection runs in. Defaults to
+    /// [`Threads::Current`], the caller's pool (rayon's global pool
+    /// outside any `install`). The permutation does not depend on it.
+    pub threads: Threads,
 }
 
 impl Default for MetisOptions {
@@ -233,6 +238,7 @@ impl Default for MetisOptions {
             sep_cover: 0,
             leaf_order: 0,
             multisection: 0,
+            threads: Threads::Current,
         }
     }
 }
@@ -302,6 +308,14 @@ pub fn metis_order_interruptible(
 /// construction, and recursive nested dissection with an AMD leaf
 /// fallback for subgraphs of at most `nd_to_amd_switch` vertices.
 pub fn metis_order_full(
+    pattern: &CscPattern<'_>,
+    opts: &MetisOptions,
+) -> Result<(Vec<i32>, OrderingStats, MetisStats), OrderingError> {
+    opts.threads.run(|| metis_order_in_place(pattern, opts))
+}
+
+/// [`metis_order_full`] on the calling thread's pool.
+fn metis_order_in_place(
     pattern: &CscPattern<'_>,
     opts: &MetisOptions,
 ) -> Result<(Vec<i32>, OrderingStats, MetisStats), OrderingError> {

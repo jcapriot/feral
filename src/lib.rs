@@ -32,6 +32,9 @@ pub use error::FeralError;
 /// [`symbolic::supernode::SupernodeParams::interrupt`] and
 /// [`Solver::with_interrupt`].
 pub use feral_ordering_core::interrupt::Interrupt;
+/// Which rayon pool the symbolic phase runs in. See
+/// [`symbolic::supernode::SupernodeParams::threads`].
+pub use feral_ordering_core::threads::Threads;
 pub use inertia::Inertia;
 pub use io::mtx::{parse_mtx, read_mtx, MtxMatrix};
 pub use io::sidecar::{read_sidecar, KktSidecar, SidecarInertia};

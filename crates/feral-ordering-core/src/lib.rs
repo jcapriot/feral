@@ -11,6 +11,7 @@
 //! - [`CscPattern`] — borrowed, full-symmetric, 0-based, `i32`-indexed.
 //! - [`OrderingStats`] — producer-agnostic diagnostic counters.
 //! - [`OrderingError`] — shared error shape.
+//! - [`threads::Threads`] — which rayon pool an ordering runs in.
 //! - [`CONTRACT_VERSION`] — bumped on any breaking change.
 //!
 //! Each ordering crate exposes exactly one contract-conforming
@@ -35,6 +36,7 @@
 
 pub mod interrupt;
 pub mod quotient_graph;
+pub mod threads;
 
 use core::fmt;
 

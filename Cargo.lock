@@ -265,6 +265,9 @@ dependencies = [
 [[package]]
 name = "feral-ordering-core"
 version = "0.3.0"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "feral-scotch"

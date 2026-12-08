@@ -51,6 +51,7 @@ mod vertex_separator;
 mod test_util;
 
 pub use feral_ordering_core::interrupt::Interrupt;
+pub use feral_ordering_core::threads::Threads;
 pub use feral_ordering_core::{CscPattern, OrderingError, OrderingStats, CONTRACT_VERSION};
 
 /// Tunable parameters for SCOTCH nested-dissection ordering.
@@ -103,6 +104,10 @@ pub struct ScotchOptions {
     pub node_refine: bool,
     /// Deterministic RNG seed for coarsening matching.
     pub seed: u64,
+    /// Which rayon pool nested dissection runs in. Defaults to
+    /// [`Threads::Current`], the caller's pool (rayon's global pool
+    /// outside any `install`). The permutation does not depend on it.
+    pub threads: Threads,
 }
 
 impl Default for ScotchOptions {
@@ -118,6 +123,7 @@ impl Default for ScotchOptions {
             max_imbalance: 0.05,
             node_refine: true,
             seed: 0xDEAD_BEEF,
+            threads: Threads::Current,
         }
     }
 }
@@ -189,6 +195,14 @@ pub fn scotch_order_interruptible(
 /// vertex-separator via two-sided FM, recursion on each side with an
 /// AMD leaf fallback at `amd_switch`.
 pub fn scotch_order_full(
+    pattern: &CscPattern<'_>,
+    opts: &ScotchOptions,
+) -> Result<(Vec<i32>, OrderingStats, ScotchStats), OrderingError> {
+    opts.threads.run(|| scotch_order_in_place(pattern, opts))
+}
+
+/// [`scotch_order_full`] on the calling thread's pool.
+fn scotch_order_in_place(
     pattern: &CscPattern<'_>,
     opts: &ScotchOptions,
 ) -> Result<(Vec<i32>, OrderingStats, ScotchStats), OrderingError> {

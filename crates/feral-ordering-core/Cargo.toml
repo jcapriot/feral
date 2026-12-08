@@ -16,5 +16,6 @@ categories = ["mathematics", "science"]
 name = "feral_ordering_core"
 
 [dependencies]
+rayon = "1.10"
 
 [dev-dependencies]
